@@ -1,0 +1,450 @@
+"""Хранение викторин и состояний сессий в SQLite."""
+
+import logging
+import sqlite3
+from collections.abc import Generator
+from contextlib import closing, contextmanager
+from pathlib import Path
+from uuid import uuid4
+from secrets import token_urlsafe
+
+from app.schemas import AnswerOption, Question, Quiz
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_DB_PATH = Path(__file__).resolve().parents[1] / "data" / "quizsystem.sqlite3"
+SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+SESSION_TTL_SECONDS = 6 * 60 * 60
+
+
+class QuizStorage:
+    """Хранит викторины и управляет публикацией и закрытием регистрации.
+
+    Каждая операция использует отдельное подключение к файловой базе SQLite.
+    Перед первым чтением или записью нужно вызвать initialize().
+    """
+
+    def __init__(self, db_path: Path = DEFAULT_DB_PATH) -> None:
+        """Запоминает путь к базе для последующих операций.
+
+        Args:
+            db_path: Путь к файлу SQLite. По умолчанию используется
+                data/quizsystem.sqlite3 в корне проекта.
+        """
+        self._db_path = db_path
+
+    def _connect(self) -> sqlite3.Connection:
+        """Открывает соединение с ручным запуском транзакций.
+
+        Для соединения включает проверку внешних ключей и доступ к столбцам
+        результата по имени через sqlite3.Row. Соединение закрывает вызывающий код.
+
+        Returns:
+            Настроенное открытое соединение SQLite.
+
+        Raises:
+            sqlite3.Error: Не удалось открыть или настроить соединение.
+        """
+        # Управляем транзакциями явно, начиная с SQL-команды BEGIN.
+        connection = sqlite3.connect(self._db_path, isolation_level=None)
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.row_factory = sqlite3.Row
+        except sqlite3.Error:
+            connection.close()
+            raise
+        return connection
+
+    @contextmanager
+    def _transaction(self) -> Generator[sqlite3.Connection, None, None]:
+        """Открывает транзакцию на время выполнения блока with.
+
+        При успешном выходе фиксирует изменения. При ошибке в блоке или
+        при фиксации откатывает транзакцию. Соединение закрывается при выходе,
+        а исключение из блока передаётся вызывающему коду.
+
+        Yields:
+            Соединение SQLite с открытой транзакцией.
+
+        Raises:
+            sqlite3.Error: Не удалось открыть соединение, начать, зафиксировать
+                или откатить транзакцию.
+        """
+        # Контекст sqlite3.Connection откатывает изменения при исключении.
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN")
+            yield connection
+            
+    def initialize(self) -> None:
+        """Создаёт каталог базы и применяет schema.sql в одной транзакции.
+
+        Повторный вызов сохраняет существующие таблицы и данные.
+
+        Returns:
+            None.
+
+        Raises:
+            OSError: Не удалось прочитать schema.sql или создать каталог базы.
+            UnicodeDecodeError: Файл схемы содержит некорректный UTF-8.
+            sqlite3.Error: Не удалось открыть базу, применить или зафиксировать схему.
+        """
+        schema = SCHEMA_PATH.read_text(encoding="utf-8")
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        with closing(self._connect()) as connection, connection:
+            # BEGIN находится внутри скрипта, поскольку executescript()
+            # может зафиксировать уже открытую транзакцию перед исполнением.
+            connection.executescript(f"BEGIN IMMEDIATE;\n{schema}")
+            self._migrate_join_tokens(connection)
+
+        logger.info("Схема базы викторин готова.")
+        
+    @staticmethod
+    def _migrate_join_tokens(connection: sqlite3.Connection) -> None:
+        """Добавляет поле токена и заполняет его для действующих сессий.
+
+        Args:
+            connection: Соединение SQLite с открытой транзакцией записи
+                и sqlite3.Row в качестве row_factory.
+
+        Returns:
+            None.
+
+        Raises:
+            sqlite3.Error: Не удалось обновить схему или назначить токены.
+        """
+        columns = connection.execute("PRAGMA table_info(quiz_sessions)").fetchall()
+        if not any(column["name"] == "join_token" for column in columns):
+            connection.execute("ALTER TABLE quiz_sessions ADD COLUMN join_token TEXT")
+            
+        # Создаём индекс после проверки столбца, чтобы обновить и старую базу
+        connection.execute(
+            f"""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_quiz_sessions_join_token
+                ON quiz_sessions (join_token)
+            """            
+        )
+        
+        sessions = connection.execute(
+            f"""
+                SELECT id
+                FROM quiz_sessions
+                WHERE join_token IS NULL
+                    AND published_at <= unixepoch("now")
+                    AND expires_at > unixepoch("now")
+            """            
+        ).fetchall()
+        
+        connection.executemany(
+            f"""
+                UPDATE quiz_sessions
+                SET join_token = ?
+                WHERE id = ?
+            """,
+            ((token_urlsafe(16), session["id"]) for session in sessions)
+        )
+        
+        
+
+    def create_draft(self, quiz: Quiz) -> str:
+        """Сохраняет черновик, вопросы и варианты ответов в одной транзакции.
+
+        Позиции вопросов и вариантов отсчитываются с нуля и сохраняют
+        порядок из переданной викторины.
+
+        Args:
+            quiz: Проверенная модель Quiz с заголовком, версией схемы,
+                вопросами, вариантами ответов и ID правильных вариантов.
+
+        Returns:
+            ID новой сессии в виде 32 шестнадцатеричных символов.
+
+        Raises:
+            sqlite3.IntegrityError: Данные нарушают ограничения схемы,
+                например правильный вариант отсутствует у своего вопроса.
+            sqlite3.Error: Другая ошибка SQLite при записи или фиксации.
+        """
+        session_id = uuid4().hex
+
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT INTO quiz_sessions (id, schema_version, title) VALUES (?, ?, ?)",
+                (session_id, quiz.schema_version, quiz.title),
+            )
+            for question_position, question in enumerate(quiz.questions):
+                connection.execute(
+                    """
+                    INSERT INTO questions (session_id, id, position, text, correct_option_id)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session_id, question.id, question_position,
+                        question.text, question.correct_option_id,
+                    ),
+                )
+                connection.executemany(
+                    """
+                    INSERT INTO answer_options (session_id, question_id, id, position, text)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        (session_id, question.id, option.id, position, option.text)
+                        for position, option in enumerate(question.options)
+                    ),
+                )
+
+        logger.info(
+            "Черновик сохранён. session_id=%s, вопросов=%d.",
+            session_id, len(quiz.questions),
+        )
+        return session_id
+    
+    def load_quiz(self, session_id: str) -> Quiz | None:
+        """Загружает полную викторину для администратора.
+
+        Сохраняет порядок вопросов и вариантов и включает ID правильных ответов.
+        Читает данные одним согласованным снимком. При восстановлении
+        моделей ошибки их валидации передаются вызывающему коду.
+
+        Args:
+            session_id: ID сессии, возвращённый create_draft().
+
+        Returns:
+            Модель Quiz, если запись сессии есть в базе, или None, если её нет.
+            Поиск выполняется по ID независимо от статуса публикации и срока.
+
+        Raises:
+            sqlite3.Error: Не удалось выполнить чтение из базы.
+        """
+        # Все SELECT внутри транзакции читают согласованный снимок базы.
+        with self._transaction() as connection:
+            session = connection.execute(
+                "SELECT schema_version, title FROM quiz_sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if session is None:
+                return None
+
+            option_rows = connection.execute(
+                """
+                SELECT question_id, id, text
+                FROM answer_options
+                WHERE session_id = ?
+                ORDER BY question_id, position
+                """,
+                (session_id,),
+            )
+            options_by_question: dict[str, list[AnswerOption]] = {}
+            for row in option_rows:
+                option = AnswerOption(id=row["id"], text=row["text"])
+                options_by_question.setdefault(row["question_id"], []).append(option)
+
+            question_rows = connection.execute(
+                """
+                SELECT id, text, correct_option_id
+                FROM questions
+                WHERE session_id = ?
+                ORDER BY position
+                """,
+                (session_id,),
+            )
+            questions = [
+                Question(
+                    id=row["id"],
+                    text=row["text"],
+                    correct_option_id=row["correct_option_id"],
+                    options=options_by_question.get(row["id"], []),
+                )
+                for row in question_rows
+            ]
+
+        return Quiz(
+            schema_version=session["schema_version"],
+            title=session["title"],
+            questions=questions,
+        )
+        
+    def publish(self, session_id: str) -> bool:
+        """Публикует черновик и устанавливает срок действия сессии.
+
+        Срок истекает через шесть часов после публикации. Обе отметки
+        сохраняются как целое число секунд с начала эпохи Unix.
+
+        Args:
+            session_id: ID черновика, возвращённый create_draft().
+
+        Returns:
+            True, если черновик опубликован. False, если сессия отсутствует
+            или уже опубликована. Повторный вызов сохраняет исходный срок.
+
+        Raises:
+            sqlite3.Error: Не удалось записать или зафиксировать время публикации.
+        """
+        join_token = token_urlsafe(16)
+        
+        with self._transaction() as connection:
+            result = connection.execute(
+                """
+                UPDATE quiz_sessions
+                SET published_at = unixepoch('now'),
+                    expires_at = unixepoch('now') + ?,
+                    join_token = ?
+                WHERE id = ? AND published_at IS NULL
+                """,
+                (SESSION_TTL_SECONDS, join_token, session_id),
+            )
+            published = result.rowcount == 1
+
+        if published:
+            logger.info("Сессия опубликована. session_id=%s.", session_id)
+        return published
+    
+    def get_join_token(self, session_id: str) -> str | None:
+        """Читает токен опубликованной сессии до истечения её срока.
+
+        Args:
+            session_id: Идентификатор сессии.
+
+        Returns:
+            Токен входа. Если сессия отсутствует, ещё не опубликована,
+            уже истекла или токен отсутствует, возвращает None.
+
+        Raises:
+            sqlite3.Error: Не удалось прочитать токен из базы.
+        """
+        with self._transaction() as connection:
+            row = connection.execute(
+                f"""
+                    SELECT join_token
+                    FROM quiz_sessions
+                    WHERE id = ?
+                        AND published_at <= unixepoch("now")
+                        AND expires_at > unixepoch("now")
+                """,
+                (session_id,),                
+            ).fetchone()
+            
+        return row["join_token"] if row is not None else None
+    
+    def close_registration(self, session_id: str) -> bool:
+        """Записывает время закрытия регистрации для действующей сессии.
+
+        Args:
+            session_id: ID сессии, возвращённый create_draft().
+
+        Returns:
+            True, если регистрация закрыта этим вызовом. False, если сессия
+            отсутствует, ещё не открылась, уже истекла или регистрация закрыта.
+
+        Raises:
+            sqlite3.Error: Не удалось записать или зафиксировать время закрытия.
+        """
+        with self._transaction() as connection:
+            result = connection.execute(
+                """
+                UPDATE quiz_sessions
+                SET registration_closed_at = unixepoch('now')
+                WHERE id = ? AND published_at <= unixepoch('now')
+                  AND expires_at > unixepoch('now') AND registration_closed_at IS NULL
+                """,
+                (session_id,),
+            )
+            closed = result.rowcount == 1
+
+        if closed:
+            logger.info("Регистрация закрыта. session_id=%s.", session_id)
+        return closed
+    
+    def register_participant(self, name: str, token: str) -> str | None:
+        """Регистрирует участника, пока сессия принимает новых участников.
+
+        Args:
+            name: Проверенное вызывающим кодом непустое имя участника.
+                Одинаковые имена в одной сессии допустимы.
+            token: Общий токен входа. Регистр символов учитывается.
+
+        Returns:
+            Идентификатор участника после фиксации записи или None,
+            если токен неизвестен, сессия недоступна либо регистрация закрыта.
+
+        Raises:
+            sqlite3.Error: Не удалось записать участника или зафиксировать транзакцию.            
+        """
+        participant_id = uuid4().hex
+        
+        with self._transaction() as connection:
+            result = connection.execute(
+                f"""
+                    INSERT INTO participants (session_id, id, name)
+                    SELECT id, ?, ?
+                    FROM quiz_sessions
+                    WHERE join_token = ?
+                        AND published_at <= unixepoch("now")
+                        AND expires_at > unixepoch("now")
+                        AND registration_closed_at IS NULL
+                """,
+                (participant_id, name, token),               
+            )
+            registered = result.rowcount == 1
+        return participant_id if registered else None
+        
+
+    def finish_session(self, session_id: str) -> bool:
+        """Удаляет опубликованную сессию после подтверждения администратора.
+
+        Подтверждение обрабатывает вызывающий код. Если нужен PDF-отчёт,
+        его экспортируют до вызова этого метода. SQLite в той же транзакции
+        каскадно удаляет вопросы, варианты, участников и их ответы.
+        Срок действия сессии и состояние регистрации на удаление не влияют.
+
+        Args:
+            session_id: ID сессии, возвращённый create_draft().
+
+        Returns:
+            True, если сессия удалена. False, если сессия отсутствует
+            или ещё не опубликована.
+
+        Raises:
+            sqlite3.Error: Не удалось удалить сессию или зафиксировать транзакцию.
+        """
+        with self._transaction() as connection:
+            result = connection.execute(
+                """
+                DELETE FROM quiz_sessions
+                WHERE id = ? AND published_at IS NOT NULL
+                """,
+                (session_id,),
+            )
+            finished = result.rowcount == 1
+
+        if finished:
+            logger.info("Сессия завершена и удалена. session_id=%s.", session_id)
+        return finished
+
+    def delete_expired_sessions(self) -> int:
+        """Удаляет все сессии с истёкшим сроком действия.
+
+        Сессия подлежит удалению с секунды expires_at включительно.
+        У черновиков expires_at равен NULL, поэтому они сохраняются.
+        Связанные записи удаляются каскадно в той же транзакции.
+
+        Returns:
+            Число удалённых сессий без учёта связанных записей.
+            Если просроченных сессий нет, возвращает 0.
+
+        Raises:
+            sqlite3.Error: Не удалось удалить сессии или зафиксировать транзакцию.
+        """
+        with self._transaction() as connection:
+            result = connection.execute(
+                """
+                DELETE FROM quiz_sessions
+                WHERE expires_at <= unixepoch('now')
+                """
+            )
+            deleted_count = result.rowcount
+
+        if deleted_count:
+            logger.info("Удалено просроченных сессий: %d.", deleted_count)
+        return deleted_count
+            

@@ -1,0 +1,351 @@
+import asyncio
+import logging 
+import sqlite3
+
+from fastapi import FastAPI, HTTPException, Request, status, Response 
+from pydantic import BaseModel, StringConstraints
+from typing import Annotated
+from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator
+
+from app.storage import QuizStorage
+from app.schemas import Quiz
+from app.storage import QuizStorage
+
+CLEANUP_INTERVAL_SECONDS = 60
+logger = logging.getLogger(__name__)
+
+
+async def cleanup_expired_sessions(storage: QuizStorage, stop_event: asyncio.Event) -> None:
+    """Периодически удаляет просроченные сессии до остановки приложения.
+
+        При ошибке SQLite пишет её в журнал и повторяет попытку через интервал.
+
+        Args:
+            storage: Инициализированное хранилище викторин.
+            stop_event: Событие, которое приложение устанавливает при остановке.
+
+        Returns:
+            None после получения сигнала остановки.
+
+        Raises:
+            asyncio.CancelledError: Фоновая задача была отменена извне.
+    """
+    while True:
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(), timeout=CLEANUP_INTERVAL_SECONDS
+            )
+        except asyncio.TimeoutError:
+            pass
+        else:
+            return
+        
+        try:
+            await asyncio.to_thread(storage.delete_expired_sessions)
+        except sqlite3.Error as e:
+            logger.exception(f"Не удалось удалить просроченные сессии: {e}")
+            
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+    """Готовит базу перед запуском и управляет фоновой очисткой.
+    
+        Args:
+            app: Экземпляр приложения, который FastAPI передаёт при запуске.
+    
+        Yields:
+            None после инициализации базы и первой очистки. Затем приложение
+            начинает обрабатывать запросы.
+    
+        Raises:
+            OSError: Не удалось прочитать схему или создать каталог базы.
+            UnicodeDecodeError: Файл схемы содержит некорректный UTF-8.
+            sqlite3.Error: Ошибка SQLite при инициализации или первой очистке.
+        """
+    storage = QuizStorage()
+    await asyncio.to_thread(storage.initialize)
+    await asyncio.to_thread(storage.delete_expired_sessions)
+    app.state.storage = storage
+    
+    stop_event = asyncio.Event()
+    cleanup_task = asyncio.create_task(cleanup_expired_sessions(storage, stop_event))
+    try:
+        yield
+    finally:
+        stop_event.set()
+        await cleanup_task          
+
+
+class DraftCreated(BaseModel):
+    """Ответ API после сохранения черновика.
+
+    Attributes:
+        session_id: Идентификатор созданной сессии.
+    """
+    session_id: str
+    
+app = FastAPI(title="QuizSystem", lifespan=lifespan)
+
+
+class JoinTokenResponse(BaseModel):
+    """Ответ API с токеном входа в викторину.
+
+    Attributes:
+        join_token: Общий токен входа для участников сессии.
+    """
+    join_token: str
+    
+    
+class ParticipantJoinRequest(BaseModel):
+    """Данные для входа участника в викторину.
+
+    Attributes:
+        name: Имя участника. Пробелы по краям удаляются.
+        token: Общий токен викторины. Сохраняется в исходном виде.
+    """
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    token: Annotated[str, StringConstraints(min_length=1)]
+    
+
+class ParticipantJoined(BaseModel):
+    """Результат успешной регистрации.
+
+    Attributes:
+        participant_id: Идентификатор созданной записи участника.
+    """
+    participant_id: str
+
+    
+@app.post("/admin/sessions", status_code=status.HTTP_201_CREATED)
+def create_session(quiz: Quiz, request: Request) -> DraftCreated:
+    """Сохраняет черновик викторины в SQLite.
+
+    Args:
+        quiz: Викторина, проверенная FastAPI по модели Quiz.
+        request: Текущий HTTP-запрос. Через него обработчик получает
+            хранилище из состояния приложения.
+
+    Returns:
+        Ответ с идентификатором созданной сессии.
+
+    Raises:
+        HTTPException: Ответ 500, если SQLite не смогла записать
+            черновик или зафиксировать транзакцию.
+    """
+    storage: QuizStorage = request.app.state.storage
+    try:
+        session_id = storage.create_draft(quiz)
+    except sqlite3.Error as e:
+        logger.exception(f"Не удалось сохранить черновик викторины: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Не удалось сохранить черновик викторины"
+        ) from e        
+        
+    return DraftCreated(session_id=session_id)
+
+@app.post(
+    "/admin/sessions/{session_id}/publish",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response
+)
+def publish_session(session_id: str, request: Request) -> Response:
+    """Публикует черновик викторины на шесть часов.
+
+    Args:
+        session_id: Идентификатор черновика из URL.
+        request: Текущий HTTP-запрос. Через него обработчик получает
+            хранилище из состояния приложения.
+
+    Returns:
+        Ответ 204 No Content после успешной публикации.
+
+    Raises:
+        HTTPException: Ответ 409, если сессия отсутствует или уже
+            опубликована. Ответ 500, если SQLite не смогла выполнить
+            или зафиксировать обновление.
+    """
+    
+    storage: QuizStorage = request.app.state.storage
+    try:
+        published = storage.publish(session_id)
+    except sqlite3.Error as e:
+        logger.exception(f"Не удалось опубликовать сессию {session_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Не удалось опубликовать сессию"
+        ) from e
+        
+    if not published:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Сессия отсутствует или уже опубликована"
+        )
+        
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@app.post(
+    "/admin/sessions/{session_id}/close-registration",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response
+)  
+def close_registration(session_id: str, request: Request) -> Response:
+    """Закрывает регистрацию участников в действующей сессии.
+
+    Args:
+        session_id: Идентификатор сессии из URL.
+        request: Текущий HTTP-запрос, через который обработчик получает
+            хранилище из состояния приложения.
+
+    Returns:
+        Ответ 204 No Content после сохранения времени закрытия регистрации.
+
+    Raises:
+        HTTPException: Ответ 409, если сессия отсутствует, ещё не открыта,
+            уже истекла или регистрация закрыта. Ответ 500, если SQLite
+            не смогла выполнить или зафиксировать обновление.
+    """
+    storage: QuizStorage = request.app.state.storage
+    
+    try:
+        closed = storage.close_registration(session_id)
+    except sqlite3.Error as e:
+        logger.exception(f"Не удалось закрыть регистрацию сессии {session_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Не удалось закрыть регистрацию"
+        ) from e
+        
+    if not closed:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Для этой сессии нет открытой регистрации"
+        )
+        
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+       
+
+@app.post(
+    "/admin/sessions/{session_id}/finish",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+)
+def finish_session(session_id: str, request: Request) -> Response:
+    """Завершает опубликованную викторину и удаляет данные сессии.
+
+    Args:
+        session_id: Идентификатор опубликованной сессии из URL.
+        request: Текущий HTTP-запрос, через который обработчик получает
+            хранилище из состояния приложения.
+
+    Returns:
+        Ответ 204 No Content после успешного удаления сессии
+        и всех связанных записей.
+
+    Raises:
+        HTTPException: Ответ 409, если сессия отсутствует или ещё
+            не опубликована. Ответ 500, если SQLite не смогла
+            выполнить или зафиксировать удаление.
+    """
+    storage: QuizStorage = request.app.state.storage
+
+    try:
+        finished = storage.finish_session(session_id)
+    except sqlite3.Error as e:
+        logger.exception(f"Не удалось завершить сессию {session_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Не удалось завершить сессию.",
+        ) from e
+
+    if not finished:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Сессия отсутствует или ещё не опубликована.",
+        )
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    
+    
+@app.get("/admin/sessions/{session_id}/join-token")
+def read_join_token(session_id: str, request: Request, response: Response) -> JoinTokenResponse:
+    """Возвращает сохранённый токен действующей сессии.
+
+    Args:
+        session_id: Идентификатор сессии из URL.
+        request: HTTP-запрос, через который доступно хранилище приложения.
+        response: Объект ответа для установки заголовка Cache-Control.
+
+    Returns:
+        Модель с токеном входа и HTTP-статусом 200.
+
+    Raises:
+        HTTPException: Ответ 404, если токен недоступен,
+            или 500, если SQLite не смогла его прочитать.
+    """
+    storage: QuizStorage = request.app.state.storage
+    
+    try:
+        join_token = storage.get_join_token(session_id)
+    except sqlite3.Error as e:
+        logger.exception(f"Не удалось прочитать токен для сессии {session_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Не удалось прочитать токен.",
+        ) from e
+
+    if join_token is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Токен входа для этой сессии недоступен.",
+            headers={"Cache-Control": "no-store"}
+        )
+
+    response.headers["Cache-Control"] = "no-store"
+    return JoinTokenResponse(join_token=join_token)
+
+
+@app.post("/participants/join", status_code=status.HTTP_201_CREATED)
+def join_quiz(payload: ParticipantJoinRequest, request: Request) -> ParticipantJoined:
+    """Регистрирует участника по имени и токену викторины.
+
+    Args:
+        payload: Имя и токен, проверенные по модели запроса.
+        request: HTTP-запрос, через который доступно хранилище приложения.
+
+    Returns:
+        Ответ с идентификатором участника и HTTP-статусом 201.
+
+    Raises:
+        HTTPException: Ответ 404, если вход в викторину недоступен,
+            или 500, если SQLite не смогла сохранить участника.
+    """
+    storage: QuizStorage = request.app.state.storage
+
+    try:
+        participant_id = storage.register_participant(payload.name, payload.token)
+    except sqlite3.Error as e:
+        logger.exception(f"Не удалось зарегистрировать участника {payload.name}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Не удалось зарегистрировать участника."
+        ) from e
+        
+    if participant_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Вход в викторину недоступен."
+        )
+
+    return ParticipantJoined(participant_id=participant_id)
+
+
+@app.get("/health")
+def health_check() -> dict[str, str]:
+    """Возвращает статус доступности приложения.
+    
+        Returns:
+            Словарь {"status": "ok"}.
+    """
+    return {"status": "ok"}
