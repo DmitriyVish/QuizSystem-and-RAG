@@ -8,13 +8,16 @@ from pathlib import Path
 from uuid import uuid4
 from secrets import token_urlsafe
 
-from app.schemas import AnswerOption, Question, Quiz
+from app.schemas import AnswerOption, Question, Quiz, PlayableQuestion
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[1] / "data" / "quizsystem.sqlite3"
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 SESSION_TTL_SECONDS = 6 * 60 * 60
+
+class ParticipantUnavailableError(LookupError):
+    """Участник не найден или его сессия больше недоступна."""
 
 
 class QuizStorage:
@@ -387,8 +390,80 @@ class QuizStorage:
             )
             registered = result.rowcount == 1
         return participant_id if registered else None
-        
+    
+    def get_next_question(self, participant_id: str) -> PlayableQuestion | None:
+        """Возвращает первый вопрос, на который участник ещё не ответил.
 
+        Args:
+            participant_id: Личный идентификатор, выданный при регистрации.
+
+        Returns:
+            Вопрос с вариантами ответа или None, если участник уже
+            ответил на все вопросы действующей сессии.
+
+        Raises:
+            ParticipantUnavailableError: По идентификатору не удалось
+                однозначно найти участника действующей сессии.
+            sqlite3.Error: Не удалось прочитать данные сессии.
+        """
+        with self._transaction() as connection:
+            participants = connection.execute(
+                f"""
+                    SELECT p.session_id
+                    FROM participants AS p
+                    JOIN quiz_sessions AS s ON s.id = p.session_id
+                    WHERE p.id = ?
+                        AND s.published_at <= unixepoch("now")
+                        AND s.expires_at > unixepoch("now")
+                    LIMIT 2
+                """,
+                (participant_id,),
+            ).fetchall()
+            
+            if len(participants) != 1:
+                raise ParticipantUnavailableError(participant_id)
+            
+            session_id = participants[0]["session_id"]
+            question = connection.execute(
+                f"""
+                    SELECT q.id, q.text
+                    FROM questions AS q
+                    WHERE q.session_id = ?
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM answers AS a
+                            WHERE a.session_id = q.session_id
+                                AND a.participant_id = ?
+                                AND a.question_id = q.id
+                        )
+                    ORDER BY q.position ASC
+                    LIMIT 1
+                """,
+                (session_id, participant_id),                
+            ).fetchone()
+            
+            if question is None:
+                return None
+            
+            option_rows = connection.execute(
+                f"""
+                    SELECT id, text
+                    FROM answer_options 
+                    WHERE session_id = ? AND question_id = ?
+                    ORDER BY position
+                """,
+                (session_id, question["id"]),
+            ).fetchall()
+            
+        return PlayableQuestion(
+            id=question["id"],
+            text=question["text"],
+            options=[
+                AnswerOption(id=row["id"], text=row["text"])
+                for row in option_rows
+            ],
+        )          
+            
     def finish_session(self, session_id: str) -> bool:
         """Удаляет опубликованную сессию после подтверждения администратора.
 

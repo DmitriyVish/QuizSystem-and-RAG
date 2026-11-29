@@ -64,4 +64,16 @@ class Quiz(QuizBaseModel):
             )
 
         return self  
+    
+class PlayableQuestion(BaseModel):
+    """Вопрос для прохождения викторины.
+
+    Attributes:
+        id: Идентификатор вопроса.
+        text: Текст вопроса.
+        options: Варианты ответа в порядке, заданном в викторине.
+    """
+    id: str
+    text: str
+    options: list[AnswerOption]
       

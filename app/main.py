@@ -2,15 +2,17 @@ import asyncio
 import logging 
 import sqlite3
 
-from fastapi import FastAPI, HTTPException, Request, status, Response 
+from fastapi import FastAPI, HTTPException, Request, status, Response, Depends 
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
 from pydantic import BaseModel, StringConstraints
 from typing import Annotated
 from contextlib import asynccontextmanager
 from collections.abc import AsyncGenerator
 
 from app.storage import QuizStorage
-from app.schemas import Quiz
-from app.storage import QuizStorage
+from app.schemas import Quiz, PlayableQuestion
+from app.storage import QuizStorage, ParticipantUnavailableError
 
 CLEANUP_INTERVAL_SECONDS = 60
 logger = logging.getLogger(__name__)
@@ -339,6 +341,61 @@ def join_quiz(payload: ParticipantJoinRequest, request: Request) -> ParticipantJ
         )
 
     return ParticipantJoined(participant_id=participant_id)
+
+participant_bearer = HTTPBearer(auto_error=False)
+
+class NextQuestionResponse(BaseModel):
+    """Результат запроса следующего вопроса.
+
+    Attributes:
+        question: Следующий вопрос или None, если прохождение завершено.
+    """
+    question: PlayableQuestion | None 
+    
+@app.get("/participants/me/next-question")
+def read_next_question(
+    request: Request,
+    response: Response,
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None,
+        Depends(participant_bearer)
+        ]
+    ) -> NextQuestionResponse:
+    """Возвращает следующий вопрос зарегистрированного участника.
+
+    Args:
+        request: HTTP-запрос, через который доступно хранилище приложения.
+        response: Объект ответа для установки заголовка Cache-Control.
+        credentials: Личный ключ участника из заголовка Authorization.
+
+    Returns:
+        Ответ 200 с вопросом или с question=null после последнего ответа.
+
+    Raises:
+        HTTPException: Ответ 401, если доступ недоступен, или 500,
+            если SQLite не смогла прочитать данные.
+    """
+    storage: QuizStorage = request.app.state.storage
+    
+    try:
+        if credentials is None:
+            raise ParticipantUnavailableError
+        question = storage.get_next_question(credentials.credentials)
+    except ParticipantUnavailableError as e:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Доступ к прохождению викторины недоступен.",
+            headers={"WWW-Authenticate": "Bearer"}
+        ) from e
+    except sqlite3.Error as e:
+        logger.exception("Не удалось получить следующий вопрос.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Не удалось получить следующий вопрос."
+        ) from e
+        
+    response.headers["Cache-Control"] = "no-store"
+    return NextQuestionResponse(question=question)
 
 
 @app.get("/health")
