@@ -10,9 +10,14 @@ from typing import Annotated
 from contextlib import asynccontextmanager
 from collections.abc import AsyncGenerator
 
-from app.storage import QuizStorage
 from app.schemas import Quiz, PlayableQuestion
-from app.storage import QuizStorage, ParticipantUnavailableError
+
+from app.storage import (
+    QuizStorage,
+    ParticipantUnavailableError,
+    AnswerConflictError,
+    InvalidAnswerOptionError
+    )
 
 CLEANUP_INTERVAL_SECONDS = 60
 logger = logging.getLogger(__name__)
@@ -396,6 +401,79 @@ def read_next_question(
         
     response.headers["Cache-Control"] = "no-store"
     return NextQuestionResponse(question=question)
+
+
+class SubmitAnswerRequest(BaseModel):
+    """Выбранный участником вариант ответа.
+
+    Attributes:
+        question_id: Идентификатор вопроса из ответа next-question.
+        option_id: Идентификатор выбранного варианта этого вопроса.
+    """
+    question_id: Annotated[str, StringConstraints(min_length=1)]
+    option_id: Annotated[str, StringConstraints(min_length=1)]
+
+
+@app.post("/participants/me/answers", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
+def submit_participant_answer(
+    payload: SubmitAnswerRequest,
+    request: Request,
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None,
+        Depends(participant_bearer)
+        ]
+    ) -> Response:
+    """Сохраняет ответ участника на текущий вопрос.
+
+    Args:
+        payload: Идентификаторы вопроса и выбранного варианта.
+        request: HTTP-запрос, через который доступно хранилище приложения.
+        credentials: Личный ключ участника из заголовка Authorization.
+
+    Returns:
+        Пустой ответ 204 после сохранения или повтора того же ответа
+        в действующей сессии.
+
+    Raises:
+        HTTPException: Ответ 401 при отсутствии доступа, 409 при
+            конфликте с текущим состоянием прохождения, 422 для чужого
+            варианта или 500 при ошибке SQLite.
+    """
+    storage: QuizStorage = request.app.state.storage
+    
+    try:
+        if credentials is None:
+            raise ParticipantUnavailableError
+        
+        storage.submit_answer(
+            credentials.credentials,
+            payload.question_id,
+            payload.option_id
+        )
+    except ParticipantUnavailableError as e:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Доступ к прохождению викторины недоступен.",
+            headers={"WWW-Authenticate": "Bearer"}
+        ) from e
+    except AnswerConflictError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e)
+        ) from e
+    except InvalidAnswerOptionError as e:
+        raise HTTPException(
+            status_code=422,
+            detail=str(e)
+        ) from e
+    except sqlite3.Error as e:
+        logger.exception("Не удалось сохранить ответ участника.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Не удалось сохранить ответ."
+        ) from e
+        
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @app.get("/health")

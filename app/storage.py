@@ -18,6 +18,12 @@ SESSION_TTL_SECONDS = 6 * 60 * 60
 
 class ParticipantUnavailableError(LookupError):
     """Участник не найден или его сессия больше недоступна."""
+    
+class AnswerConflictError(ValueError):
+    """Вопрос сейчас недоступен или ответ на него уже сохранён."""
+    
+class InvalidAnswerOptionError(ValueError):
+    """Вариант ответа не найден у текущего вопроса."""
 
 
 class QuizStorage:
@@ -59,23 +65,26 @@ class QuizStorage:
         return connection
 
     @contextmanager
-    def _transaction(self) -> Generator[sqlite3.Connection, None, None]:
+    def _transaction(self, *, immediate: bool = False) -> Generator[sqlite3.Connection, None, None]:
         """Открывает транзакцию на время выполнения блока with.
 
-        При успешном выходе фиксирует изменения. При ошибке в блоке или
-        при фиксации откатывает транзакцию. Соединение закрывается при выходе,
-        а исключение из блока передаётся вызывающему коду.
+        При успешном выходе фиксирует изменения. При исключении
+        откатывает транзакцию. Соединение закрывается в обоих случаях.
+
+        Args:
+            immediate: При True начинает транзакцию записи до первого
+                запроса. При False использует обычный BEGIN.
 
         Yields:
             Соединение SQLite с открытой транзакцией.
 
         Raises:
-            sqlite3.Error: Не удалось открыть соединение, начать, зафиксировать
-                или откатить транзакцию.
+            sqlite3.Error: Не удалось открыть соединение, начать,
+                зафиксировать или откатить транзакцию.
         """
         # Контекст sqlite3.Connection откатывает изменения при исключении.
         with closing(self._connect()) as connection, connection:
-            connection.execute("BEGIN")
+            connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
             yield connection
             
     def initialize(self) -> None:
@@ -407,6 +416,12 @@ class QuizStorage:
             sqlite3.Error: Не удалось прочитать данные сессии.
         """
         with self._transaction() as connection:
+            session_id = self._require_active_participant(connection, participant_id)
+            question = self._find_unanswered_question(connection, session_id, participant_id)
+            
+            if question is None:
+                return None
+            
             participants = connection.execute(
                 f"""
                     SELECT p.session_id
@@ -522,4 +537,147 @@ class QuizStorage:
         if deleted_count:
             logger.info("Удалено просроченных сессий: %d.", deleted_count)
         return deleted_count
+    
+    @staticmethod
+    def _require_active_participant(
+        connection: sqlite3.Connection,
+        participant_id: str
+        ) -> str:
+        """Находит действующую сессию участника.
+
+        Args:
+            connection: Соединение с открытой транзакцией.
+            participant_id: Личный идентификатор участника.
+
+        Returns:
+            Идентификатор действующей сессии.
+
+        Raises:
+            ParticipantUnavailableError: Участник действующей сессии
+                отсутствует или найден неоднозначно.
+            sqlite3.Error: Не удалось прочитать данные участника.
+        """
+        participants = connection.execute(
+            f"""
+                SELECT p.session_id
+                FROM participants AS p
+                JOIN quiz_sessions AS s ON s.id = p.session_id
+                WHERE p.id = ?
+                    AND s.published_at <= unixepoch("now")
+                    AND s.expires_at > unixepoch("now")
+                LIMIT 2
+            """,
+            (participant_id,)            
+        ).fetchall()
+        
+        if len(participants) != 1:
+            raise ParticipantUnavailableError 
+        
+        return participants[0]["session_id"]
+    
+    @staticmethod
+    def _find_unanswered_question(
+        connection: sqlite3.Connection,
+        session_id: str,
+        participant_id: str
+        ) -> sqlite3.Row | None:
+        """Выбирает первый вопрос без ответа по позиции в викторине.
+
+        Args:
+            connection: Соединение с открытой транзакцией.
+            session_id: Идентификатор действующей сессии.
+            participant_id: Идентификатор участника этой сессии.
+
+        Returns:
+            Строку с полями id и text или None, если все вопросы отвечены.
+
+        Raises:
+            sqlite3.Error: Не удалось прочитать вопросы или ответы.
+        """
+        return connection.execute(
+            f"""
+                SELECT q.id, q.text
+                FROM questions AS q
+                WHERE q.session_id = ?
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM answers AS a
+                        WHERE a.session_id = q.session_id
+                            AND a.participant_id = ?
+                            AND a.question_id = q.id
+                    )
+                    ORDER BY q.position ASC
+                    LIMIT 1
+            """,
+            (session_id, participant_id)
+        ).fetchone()
+        
+    def submit_answer(
+        self,
+        participant_id: str,
+        question_id: str,
+        option_id: str
+        ) -> None:
+        """Сохраняет ответ участника на текущий вопрос.
+
+        Args:
+            participant_id: Личный идентификатор участника.
+            question_id: Идентификатор вопроса из ответа API.
+            option_id: Идентификатор выбранного варианта.
+
+        Returns:
+            None после записи ответа или при повторной отправке
+            того же варианта в действующей сессии.
+
+        Raises:
+            ParticipantUnavailableError: Участник или сессия недоступны.
+            AnswerConflictError: Отправлен ответ на другой вопрос
+                или предпринята попытка изменить сохранённый ответ.
+            InvalidAnswerOptionError: Вариант не принадлежит вопросу.
+            sqlite3.Error: Не удалось прочитать, записать или зафиксировать данные.
+        """
+        with self._transaction(immediate=True) as connection:
+            session_id = self._require_active_participant(connection, participant_id)
+            
+            # Проверяем повтор до поиска текущего вопроса: после первой
+            # записи участник мог уже перейти дальше или закончить викторину
+            saved_answer = connection.execute(
+                f"""
+                    SELECT option_id
+                    FROM answers
+                    WHERE session_id = ?
+                        AND participant_id = ?
+                        AND question_id = ?
+                """,
+                (session_id, participant_id, question_id)                
+            ).fetchone()
+            
+            if saved_answer is not None:
+                if saved_answer["option_id"] == option_id:
+                    return
+                raise AnswerConflictError("Ответ на этот вопрос уже сохранён.")
+            
+            question = self._find_unanswered_question(connection, session_id, participant_id)
+            
+            if question is None or question["id"] != question_id:
+                raise AnswerConflictError("Этот вопрос сейчас недоступен для ответа.")
+            
+            # INSERT выполнится только если вариант найден у этого вопроса.
+            result = connection.execute(
+                f"""
+                INSERT INTO answers (
+                    session_id, participant_id, question_id, option_id
+                )
+                SELECT session_id, ?, question_id, id
+                FROM answer_options
+                WHERE session_id = ? AND question_id = ? AND id = ?
+                """,
+                (participant_id, session_id, question_id, option_id),
+            )
+
+            if result.rowcount == 0:
+                raise InvalidAnswerOptionError(
+                    "Вариант не принадлежит этому вопросу."
+                )
+    
             
