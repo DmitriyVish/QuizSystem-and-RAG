@@ -90,4 +90,32 @@ class ParticipantResult(BaseModel):
     answered_questions: int
     correct_answers: int
     is_completed: bool
+    
+class LeaderboardEntry(BaseModel):
+    """Текущий результат одного участника в общей таблице.
+
+    Attributes:
+        place: Место по числу правильных ответов, начиная с 1.
+        name: Имя, указанное при регистрации.
+        answered_questions: Число вопросов с сохранённым ответом.
+        correct_answers: Число правильных ответов и текущий балл.
+        is_completed: True, если участник ответил на все вопросы.
+        is_me: True, если строка относится к запрашивающему участнику.
+    """
+    place: int
+    name: str
+    answered_questions: int
+    correct_answers: int
+    is_completed: bool
+    is_me: bool
+    
+class LeaderboardResult(BaseModel):
+    """Снимок общей таблицы результатов действующей сессии.
+
+    Attributes:
+        total_questions: Общее число вопросов в викторине.
+        entries: Строки участников, упорядоченные по месту.
+    """
+    total_questions: int
+    entries: list[LeaderboardEntry]
       

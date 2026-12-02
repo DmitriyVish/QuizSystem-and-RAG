@@ -13,7 +13,9 @@ from app.schemas import (
     Question,
     Quiz,
     PlayableQuestion,
-    ParticipantResult
+    ParticipantResult,
+    LeaderboardEntry,
+    LeaderboardResult
     )
 
 logger = logging.getLogger(__name__)
@@ -732,3 +734,79 @@ class QuizStorage:
                 correct_answers=row["correct_answers"],
                 is_completed=answered_questions == total_questions                
             )
+            
+    def get_leaderboard(self, participant_id: str) -> LeaderboardResult:
+        """Возвращает общую таблицу действующей сессии участника.
+
+        Args:
+            participant_id: Личный идентификатор запрашивающего участника.
+
+        Returns:
+            Число вопросов и текущие результаты всех участников сессии.
+            Равные баллы дают одинаковое место.
+
+        Raises:
+            ParticipantUnavailableError: Участник действующей сессии
+                отсутствует или найден неоднозначно.
+            sqlite3.Error: Не удалось прочитать данные или завершить транзакцию.
+        """
+        with self._transaction() as connection:
+            session_id = self._require_active_participant(connection, participant_id)
+            
+            total_questions = connection.execute(
+                f"""
+                    SELECT COUNT(*)
+                    FROM questions
+                    WHERE session_id = ?                
+                """,
+                (session_id,)               
+            ).fetchone()[0]
+            
+            # Начинаем с участников, чтобы включить тех, кто ещё не отвечал.
+            rows = connection.execute(
+                f"""
+                    WITH scores AS (
+                    SELECT
+                        p.id AS participant_id,
+                        p.name,
+                        COUNT(a.question_id) AS answered_questions,
+                        COUNT(
+                            CASE WHEN a.option_id = q.correct_option_id THEN 1 END
+                        ) AS correct_answers
+                    FROM participants AS p
+                    LEFT JOIN answers AS a
+                        ON a.session_id = p.session_id
+                       AND a.participant_id = p.id
+                    LEFT JOIN questions AS q
+                        ON q.session_id = a.session_id
+                       AND q.id = a.question_id
+                    WHERE p.session_id = ?
+                    GROUP BY p.id, p.name
+                )
+                SELECT
+                    participant_id,
+                    name,
+                    answered_questions,
+                    correct_answers,
+                    DENSE_RANK() OVER (ORDER BY correct_answers DESC) AS place
+                FROM scores
+                ORDER BY place ASC, name ASC, participant_id ASC
+                """, 
+                (session_id,)                               
+            ).fetchall()
+        
+        return LeaderboardResult(
+            total_questions=total_questions,
+            entries = [
+                LeaderboardEntry(
+                    place=row["place"],
+                    name=row["name"],
+                    answered_questions=row["answered_questions"],
+                    correct_answers=row["correct_answers"],
+                    is_completed=row["answered_questions"] == total_questions,
+                    is_me=row["participant_id"] == participant_id
+                )
+                for row in rows
+            ]
+        )    
+        

@@ -16,7 +16,8 @@ from app.storage import (
     QuizStorage,
     ParticipantUnavailableError,
     AnswerConflictError,
-    InvalidAnswerOptionError
+    InvalidAnswerOptionError,
+    LeaderboardResult
     )
 
 CLEANUP_INTERVAL_SECONDS = 60
@@ -523,6 +524,53 @@ def get_participant_result(
     # Результат личный и меняется после каждого принятого ответа
     response.headers["Cache-Control"] = "no-store"
     return result
+
+@app.get("/participants/me/leaderboard")
+def read_leaderboard(
+    request: Request,
+    response: Response,
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None,
+        Depends(participant_bearer)
+        ]
+    ) -> LeaderboardResult:
+    """Возвращает общую таблицу результатов сессии участника.
+
+    Args:
+        request: HTTP-запрос, через который доступно хранилище приложения.
+        response: Объект ответа для установки заголовка Cache-Control.
+        credentials: Личный ключ участника из заголовка Authorization.
+
+    Returns:
+        Число вопросов и текущие результаты всех участников сессии.
+
+    Raises:
+        HTTPException: Ответ 401 при отсутствии доступа или 500,
+            если SQLite не смогла прочитать данные.
+    """
+    storage: QuizStorage = request.app.state.storage
+
+    try:
+        if credentials is None:
+            raise ParticipantUnavailableError
+
+        leaderboard = storage.get_leaderboard(credentials.credentials)
+    except ParticipantUnavailableError as e:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Доступ к прохождению викторины недоступен.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from e
+    except sqlite3.Error as e:
+        logger.exception("Не удалось получить таблицу результатов.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Не удалось получить таблицу результатов.",
+        ) from e
+
+    # Таблица меняется после ответов, а is_me зависит от запрашивающего.
+    response.headers["Cache-Control"] = "no-store"
+    return leaderboard
     
 
 @app.get("/health")
