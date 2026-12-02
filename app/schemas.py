@@ -76,4 +76,18 @@ class PlayableQuestion(BaseModel):
     id: str
     text: str
     options: list[AnswerOption]
+    
+class ParticipantResult(BaseModel):
+    """Текущий результат участника викторины.
+
+    Attributes:
+        total_questions: Общее число вопросов в викторине.
+        answered_questions: Число вопросов с сохранённым ответом.
+        correct_answers: Число правильных ответов. Один ответ даёт один балл.
+        is_completed: True, если участник ответил на все вопросы.
+    """
+    total_questions: int
+    answered_questions: int
+    correct_answers: int
+    is_completed: bool
       

@@ -10,7 +10,7 @@ from typing import Annotated
 from contextlib import asynccontextmanager
 from collections.abc import AsyncGenerator
 
-from app.schemas import Quiz, PlayableQuestion
+from app.schemas import Quiz, PlayableQuestion, ParticipantResult
 
 from app.storage import (
     QuizStorage,
@@ -475,6 +475,55 @@ def submit_participant_answer(
         
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
+
+@app.get("/participants/me/result")
+def get_participant_result(
+    request: Request,
+    response: Response,
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None,
+        Depends(participant_bearer)
+        ]
+    ) -> ParticipantResult:
+    """Возвращает текущий результат участника действующей сессии.
+
+    Args:
+        request: HTTP-запрос, через который доступно хранилище приложения.
+        response: Объект ответа для установки заголовка Cache-Control.
+        credentials: Личный ключ участника из заголовка Authorization.
+
+    Returns:
+        Число вопросов, отвеченных вопросов и правильных ответов,
+        а также признак завершённого прохождения.
+
+    Raises:
+        HTTPException: Ответ 401 при отсутствии доступа или 500,
+            если SQLite не смогла прочитать результат.
+    """
+    storage: QuizStorage = request.app.state.storage
+    
+    try:
+        if credentials is None:
+            raise ParticipantUnavailableError
+        
+        result = storage.get_participant_result(credentials.credentials)
+    except ParticipantUnavailableError as e:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Доступ к прохождению викторины недоступен.",
+            headers={"WWW-Authenticate": "Bearer"}
+        ) from e
+    except sqlite3.Error as e:
+        logger.exception("Не удалось получить личный результат участника.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Не удалось получить результат."
+        ) from e
+        
+    # Результат личный и меняется после каждого принятого ответа
+    response.headers["Cache-Control"] = "no-store"
+    return result
+    
 
 @app.get("/health")
 def health_check() -> dict[str, str]:

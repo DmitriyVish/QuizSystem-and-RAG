@@ -8,7 +8,13 @@ from pathlib import Path
 from uuid import uuid4
 from secrets import token_urlsafe
 
-from app.schemas import AnswerOption, Question, Quiz, PlayableQuestion
+from app.schemas import (
+    AnswerOption,
+    Question,
+    Quiz,
+    PlayableQuestion,
+    ParticipantResult
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -680,4 +686,49 @@ class QuizStorage:
                     "Вариант не принадлежит этому вопросу."
                 )
     
+    def get_participant_result(self, participant_id: str) -> ParticipantResult:
+        """Возвращает текущий результат участника действующей сессии.
+
+        Args:
+            participant_id: Личный идентификатор, выданный при регистрации.
+
+        Returns:
+            Число вопросов, отвеченных вопросов и правильных ответов,
+            а также признак завершённого прохождения.
+
+        Raises:
+            ParticipantUnavailableError: Участник действующей сессии
+                отсутствует или найден неоднозначно.
+            sqlite3.Error: Не удалось прочитать данные или завершить транзакцию.
+        """
+        with self._transaction() as connection:
+            session_id = self._require_active_participant(connection, participant_id)
             
+            # LEFT JOIN сохраняет в подсчёте вопросы, на которые ещё не ответили.
+            row = connection.execute(
+                f"""
+                    SELECT 
+                        COUNT(*) AS total_questions,
+                        COUNT(a.question_id) AS answered_questions,
+                        COUNT(
+                            CASE WHEN a.option_id = q.correct_option_id THEN 1 END
+                        ) AS correct_answers
+                    FROM questions AS q
+                    LEFT JOIN answers AS a
+                        ON a.session_id = q.session_id
+                        AND a.question_id = q.id
+                        AND a.participant_id = ?
+                    WHERE q.session_id = ?
+                """,
+                (participant_id, session_id)                
+            ).fetchone()
+            
+            total_questions = row["total_questions"]
+            answered_questions = row["answered_questions"]
+            
+            return ParticipantResult(
+                total_questions=total_questions,
+                answered_questions=answered_questions,
+                correct_answers=row["correct_answers"],
+                is_completed=answered_questions == total_questions                
+            )
