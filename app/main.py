@@ -2,16 +2,20 @@ import asyncio
 import logging 
 import sqlite3
 
-from fastapi import FastAPI, HTTPException, Request, status, Response, Depends 
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-
+from os import getenv
+from secrets import compare_digest
 from pydantic import BaseModel, StringConstraints
 from typing import Annotated
 from contextlib import asynccontextmanager
 from collections.abc import AsyncGenerator
 
-from app.schemas import Quiz, PlayableQuestion, ParticipantResult
+from fastapi import FastAPI, HTTPException, Request, status, Response, Depends 
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from reportlab.pdfbase.ttfonts import TTFError
+from reportlab.platypus.doctemplate import LayoutError
 
+from app.schemas import Quiz, PlayableQuestion, ParticipantResult
+from app.report_pdf import render_session_report_pdf
 from app.storage import (
     QuizStorage,
     ParticipantUnavailableError,
@@ -23,6 +27,8 @@ from app.storage import (
 CLEANUP_INTERVAL_SECONDS = 60
 logger = logging.getLogger(__name__)
 
+# отдельная Bearer-схема для административного доступа.
+_admin_bearer = HTTPBearer(auto_error=False, scheme_name="AdminBearer")
 
 async def cleanup_expired_sessions(storage: QuizStorage, stop_event: asyncio.Event) -> None:
     """Периодически удаляет просроченные сессии до остановки приложения.
@@ -571,7 +577,99 @@ def read_leaderboard(
     # Таблица меняется после ответов, а is_me зависит от запрашивающего.
     response.headers["Cache-Control"] = "no-store"
     return leaderboard
-    
+
+def require_admin(
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(_admin_bearer)
+    ]
+    ) -> None:
+    """Проверяет токен администратора перед выполнением маршрута.
+
+    Args:
+        credentials: Токен из заголовка Authorization. Если Bearer-токен
+            отсутствует или заголовок имеет другую схему, получает None.
+
+    Returns:
+        None, если предоставлен действующий токен администратора.
+
+    Raises:
+        HTTPException: Возвращает HTTP 401 при отсутствующем или неверном
+            токене и HTTP 503, если серверный токен не настроен.
+    """
+    expected_token = getenv("QUIZ_ADMIN_TOKEN")
+    if not expected_token:
+        raise HTTPException(
+            status_code=503,
+            detail="Доступ администратора не настроен."
+        )
+
+    if credentials is None or not compare_digest(
+        credentials.credentials.encode("utf-8"),
+        expected_token.encode("utf-8")
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Требуется действующий токен администратора.",
+            headers={"WWW-Authenticate": "Bearer"}
+        )   
+        
+@app.get(
+    "/admin/sessions/{session_id}/report.pdf",
+    dependencies=[Depends(require_admin)],
+    response_class=Response,
+    responses={
+        200: {
+            "description": "PDF-отчёт по сессии",
+            "content": {
+                "application/pdf": {
+                    "schema": {"type": "string", "format": "binary"},
+                },
+            },
+        },
+        404: {"description": "Отчёт по сессии недоступен"},
+        500: {"description": "Ошибка подготовки отчёта"},
+    },
+)
+def download_session_report(session_id: str, request: Request) -> Response:
+    """Возвращает PDF-отчёт по действующей сессии для администратора.
+
+    Args:
+        session_id: Идентификатор сессии из URL.
+        request: HTTP-запрос, через который доступно хранилище приложения.
+
+    Returns:
+        HTTP-ответ с PDF-документом и заголовком для скачивания файла.
+
+    Raises:
+        HTTPException: Возвращает HTTP 404, если отчёт недоступен,
+            или HTTP 500 при ошибке чтения SQLite или генерации PDF.
+    """
+    storage: QuizStorage = request.app.state.storage
+
+    try:
+        report = storage.get_session_report(session_id)
+        if report is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Отчёт по этой сессии недоступен."
+            )
+
+        pdf_content = render_session_report_pdf(report)
+    except (sqlite3.Error, OSError, TTFError, LayoutError):
+        logger.exception("Не удалось сформировать PDF-отчёт по сессии.")
+        raise HTTPException(
+            status_code=500,
+            detail="Не удалось сформировать PDF-отчёт.",
+        ) from None
+
+    return Response(
+        content=pdf_content,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'attachment; filename="session-report.pdf"',
+            "Cache-Control": "no-store"
+        }
+    )
 
 @app.get("/health")
 def health_check() -> dict[str, str]:

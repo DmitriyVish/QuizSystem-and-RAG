@@ -40,8 +40,8 @@ def render_session_report_pdf(report: SessionReport) -> bytes:
     """
     with _PDF_LOCK:
         if _FONT_NAME not in pdfmetrics.getRegisteredFontNames():
-            raise FileNotFoundError(f"Файл шрифта не найден: {_FONT_PATH}")
-        pdfmetrics.registerFont(TTFont(_FONT_NAME, str(_FONT_PATH)))
+            with _FONT_PATH.open("rb") as font_file:
+                pdfmetrics.registerFont(TTFont(_FONT_NAME, font_file))
         
     body = ParagraphStyle(
         "ReportBody",
