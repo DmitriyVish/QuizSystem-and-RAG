@@ -1,6 +1,14 @@
 from typing import Annotated, Self 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from pydantic import model_validator 
+from pydantic import(
+                    BaseModel,
+                    ConfigDict,
+                    Field, 
+                    StringConstraints,
+                    model_validator,
+                    AwareDatetime,
+                    NonNegativeInt,
+                    PositiveInt 
+                )
 
 NonEmptyString = Annotated[
     str,
@@ -119,3 +127,64 @@ class LeaderboardResult(BaseModel):
     total_questions: int
     entries: list[LeaderboardEntry]
       
+class SessionReportAnswer(BaseModel):
+    """Ответ участника на вопрос для отчёта администратора.
+
+    Attributes:
+        question_number: Номер вопроса в исходном порядке, начиная с 1.
+        question_text: Полная формулировка вопроса.
+        selected_answer: Текст выбранного варианта или None,
+            если участник ещё не ответил.
+        correct_answer: Текст правильного варианта.
+        is_correct: True для верного ответа, False для неверного,
+            None для вопроса без ответа.
+    """
+    question_number: PositiveInt
+    question_text: str
+    selected_answer: str | None
+    correct_answer: str
+    is_correct: bool | None
+    
+class SessionReportParticipant(BaseModel):
+    """Текущий результат участника с разбором всех вопросов.
+
+    Attributes:
+        report_number: Уникальный номер участника внутри отчёта.
+        place: Место в общей таблице. Равные баллы дают одинаковое место.
+        name: Имя, указанное при регистрации.
+        answered_questions: Количество вопросов с сохранённым ответом.
+        correct_answers: Количество верных ответов и текущий балл.
+        is_completed: True, если участник ответил на все вопросы.
+        answers: Разбор всех вопросов в исходном порядке, включая
+            вопросы без ответа.
+    """
+    report_number: PositiveInt
+    place: PositiveInt
+    name: str
+    answered_questions: NonNegativeInt
+    correct_answers: NonNegativeInt
+    is_completed: bool
+    answers: list[SessionReportAnswer]
+    
+class SessionReport(BaseModel):
+    """Хранит сводку сессии и подробные результаты её участников.
+
+    Attributes:
+        title: Название викторины.
+        published_at: Время публикации с часовым поясом.
+        generated_at: Время, на которое собраны данные отчёта,
+            с часовым поясом.
+        total_questions: Количество вопросов в викторине.
+        total_participants: Количество зарегистрированных участников.
+        completed_participants: Количество участников, ответивших
+            на все вопросы.
+        participants: Все зарегистрированные участники по порядку
+            общей таблицы. Пустой список допустим.
+    """
+    title: str
+    published_at: AwareDatetime
+    generated_at: AwareDatetime
+    total_questions: NonNegativeInt
+    total_participants: NonNegativeInt
+    completed_participants: NonNegativeInt
+    participants: list[SessionReportParticipant]
