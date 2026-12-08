@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 from secrets import token_urlsafe
+from datetime import UTC, datetime
 
 from app.schemas import (
     AnswerOption,
@@ -15,7 +16,10 @@ from app.schemas import (
     PlayableQuestion,
     ParticipantResult,
     LeaderboardEntry,
-    LeaderboardResult
+    LeaderboardResult,
+    SessionReport,
+    SessionReportAnswer,
+    SessionReportParticipant
     )
 
 logger = logging.getLogger(__name__)
@@ -763,37 +767,7 @@ class QuizStorage:
             ).fetchone()[0]
             
             # Начинаем с участников, чтобы включить тех, кто ещё не отвечал.
-            rows = connection.execute(
-                f"""
-                    WITH scores AS (
-                    SELECT
-                        p.id AS participant_id,
-                        p.name,
-                        COUNT(a.question_id) AS answered_questions,
-                        COUNT(
-                            CASE WHEN a.option_id = q.correct_option_id THEN 1 END
-                        ) AS correct_answers
-                    FROM participants AS p
-                    LEFT JOIN answers AS a
-                        ON a.session_id = p.session_id
-                       AND a.participant_id = p.id
-                    LEFT JOIN questions AS q
-                        ON q.session_id = a.session_id
-                       AND q.id = a.question_id
-                    WHERE p.session_id = ?
-                    GROUP BY p.id, p.name
-                )
-                SELECT
-                    participant_id,
-                    name,
-                    answered_questions,
-                    correct_answers,
-                    DENSE_RANK() OVER (ORDER BY correct_answers DESC) AS place
-                FROM scores
-                ORDER BY place ASC, name ASC, participant_id ASC
-                """, 
-                (session_id,)                               
-            ).fetchall()
+            rows = self._load_leaderboard_rows(connection, session_id)
         
         return LeaderboardResult(
             total_questions=total_questions,
@@ -810,3 +784,145 @@ class QuizStorage:
             ]
         )    
         
+    @staticmethod
+    def _load_leaderboard_rows(connection: sqlite3.Connection, session_id: str) -> list[sqlite3.Row]:
+        """Загружает баллы и места всех участников сессии.
+
+        Args:
+            connection: Соединение SQLite с открытой транзакцией чтения.
+            session_id: Идентификатор сессии викторины.
+
+        Returns:
+            Строки с ID участника, именем, числом данных и правильных
+            ответов, а также местом. При равных баллах участники делят
+            место. Для сессии без участников возвращает пустой список.
+
+        Raises:
+            sqlite3.Error: SQLite не смогла выполнить запрос.
+        """
+        return connection.execute(
+            f"""
+            WITH scores AS (
+                SELECT p.id AS participant_id,
+                       p.name,
+                       COUNT(a.question_id) AS answered_questions,
+                       COUNT(CASE WHEN a.option_id = q.correct_option_id THEN 1 END)
+                           AS correct_answers
+                FROM participants AS p
+                LEFT JOIN answers AS a
+                    ON a.session_id = p.session_id AND a.participant_id = p.id
+                LEFT JOIN questions AS q
+                    ON q.session_id = a.session_id AND q.id = a.question_id
+                WHERE p.session_id = ?
+                GROUP BY p.id, p.name
+            )
+            SELECT participant_id, name, answered_questions, correct_answers,
+                   DENSE_RANK() OVER (ORDER BY correct_answers DESC) AS place
+            FROM scores
+            ORDER BY place, name, participant_id
+            """,
+            (session_id,),
+        ).fetchall()
+        
+        
+    def get_session_report(self, session_id: str) -> SessionReport | None:
+        """Собирает сводку и ответы участников из одного снимка базы.
+
+        Args:
+            session_id: Идентификатор сессии викторины.
+
+        Returns:
+            Отчёт с итогами и разбором каждого вопроса для каждого
+            участника. Возвращает None для черновика, просроченной,
+            удалённой или неизвестной сессии.
+
+        Raises:
+            sqlite3.Error: Не удалось открыть транзакцию или прочитать данные.
+        """
+        with self._transaction() as connection:
+            session = connection.execute(
+                f"""
+                SELECT title, published_at, unixepoch('now') AS generated_at
+                FROM quiz_sessions
+                WHERE id = ?
+                  AND published_at <= unixepoch('now')
+                  AND expires_at > unixepoch('now')
+                """,
+                (session_id,),
+            ).fetchone()
+            
+            if session is None:
+                return None
+
+            total_questions = connection.execute(
+                "SELECT COUNT(*) FROM questions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()[0]
+            
+            ranking_rows = self._load_leaderboard_rows(connection, session_id)
+            
+            answer_rows = connection.execute(
+                f"""
+                SELECT p.id AS participant_id,
+                       q.position + 1 AS question_number,
+                       q.text AS question_text,
+                       chosen.text AS selected_answer,
+                       correct.text AS correct_answer,
+                       a.option_id = q.correct_option_id AS is_correct
+                FROM participants AS p
+                JOIN questions AS q ON q.session_id = p.session_id
+                JOIN answer_options AS correct
+                    ON correct.session_id = q.session_id
+                    AND correct.question_id = q.id
+                    AND correct.id = q.correct_option_id
+                LEFT JOIN answers AS a
+                    ON a.session_id = p.session_id
+                    AND a.participant_id = p.id
+                    AND a.question_id = q.id
+                LEFT JOIN answer_options AS chosen
+                    ON chosen.session_id = a.session_id
+                    AND chosen.question_id = a.question_id
+                    AND chosen.id = a.option_id
+                WHERE p.session_id = ?
+                ORDER BY p.id, q.position
+                """,
+                (session_id,),
+            ).fetchall()
+
+        answers_by_participant: dict[str, list[SessionReportAnswer]] = {}
+        for row in answer_rows:
+            is_correct = row["is_correct"]
+            
+            answer = SessionReportAnswer(
+                question_number=row["question_number"],
+                question_text=row["question_text"],
+                selected_answer=row["selected_answer"],
+                correct_answer=row["correct_answer"],
+                is_correct=None if is_correct is None else bool(is_correct),
+            )
+            
+            answers_by_participant.setdefault(row["participant_id"], []).append(answer)
+
+        participants = [
+            SessionReportParticipant(
+                report_number=report_number,
+                place=row["place"],
+                name=row["name"],
+                answered_questions=row["answered_questions"],
+                correct_answers=row["correct_answers"],
+                is_completed=row["answered_questions"] == total_questions,
+                answers=answers_by_participant.get(row["participant_id"], []),
+            )
+            for report_number, row in enumerate(ranking_rows, start=1)
+        ]
+        return SessionReport(
+            title=session["title"],
+            published_at=datetime.fromtimestamp(session["published_at"], tz=UTC),
+            generated_at=datetime.fromtimestamp(session["generated_at"], tz=UTC),
+            total_questions=total_questions,
+            total_participants=len(participants),
+            completed_participants=sum(p.is_completed for p in participants),
+            participants=participants
+        )
+        
+    
