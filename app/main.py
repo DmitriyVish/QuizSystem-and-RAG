@@ -129,8 +129,42 @@ class ParticipantJoined(BaseModel):
     """
     participant_id: str
 
+def require_admin(
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(_admin_bearer)
+    ]
+    ) -> None:
+    """Проверяет токен администратора перед выполнением маршрута.
+
+    Args:
+        credentials: Токен из заголовка Authorization. Если Bearer-токен
+            отсутствует или заголовок имеет другую схему, получает None.
+
+    Returns:
+        None, если предоставлен действующий токен администратора.
+
+    Raises:
+        HTTPException: Возвращает HTTP 401 при отсутствующем или неверном
+            токене и HTTP 503, если серверный токен не настроен.
+    """
+    expected_token = getenv("QUIZ_ADMIN_TOKEN")
+    if not expected_token:
+        raise HTTPException(
+            status_code=503,
+            detail="Доступ администратора не настроен."
+        )
+
+    if credentials is None or not compare_digest(
+        credentials.credentials.encode("utf-8"),
+        expected_token.encode("utf-8")
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Требуется действующий токен администратора.",
+            headers={"WWW-Authenticate": "Bearer"}
+        )   
     
-@app.post("/admin/sessions", status_code=status.HTTP_201_CREATED)
+@app.post("/admin/sessions", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_admin)])
 def create_session(quiz: Quiz, request: Request) -> DraftCreated:
     """Сохраняет черновик викторины в SQLite.
 
@@ -161,6 +195,7 @@ def create_session(quiz: Quiz, request: Request) -> DraftCreated:
 @app.post(
     "/admin/sessions/{session_id}/publish",
     status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_admin)],
     response_class=Response
 )
 def publish_session(session_id: str, request: Request) -> Response:
@@ -202,6 +237,7 @@ def publish_session(session_id: str, request: Request) -> Response:
 @app.post(
     "/admin/sessions/{session_id}/close-registration",
     status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_admin)],
     response_class=Response
 )  
 def close_registration(session_id: str, request: Request) -> Response:
@@ -243,6 +279,7 @@ def close_registration(session_id: str, request: Request) -> Response:
 @app.post(
     "/admin/sessions/{session_id}/finish",
     status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_admin)],
     response_class=Response,
 )
 def finish_session(session_id: str, request: Request) -> Response:
@@ -282,7 +319,7 @@ def finish_session(session_id: str, request: Request) -> Response:
     return Response(status_code=status.HTTP_204_NO_CONTENT)
     
     
-@app.get("/admin/sessions/{session_id}/join-token")
+@app.get("/admin/sessions/{session_id}/join-token", dependencies=[Depends(require_admin)])
 def read_join_token(session_id: str, request: Request, response: Response) -> JoinTokenResponse:
     """Возвращает сохранённый токен действующей сессии.
 
@@ -578,40 +615,6 @@ def read_leaderboard(
     response.headers["Cache-Control"] = "no-store"
     return leaderboard
 
-def require_admin(
-    credentials: Annotated[
-        HTTPAuthorizationCredentials | None, Depends(_admin_bearer)
-    ]
-    ) -> None:
-    """Проверяет токен администратора перед выполнением маршрута.
-
-    Args:
-        credentials: Токен из заголовка Authorization. Если Bearer-токен
-            отсутствует или заголовок имеет другую схему, получает None.
-
-    Returns:
-        None, если предоставлен действующий токен администратора.
-
-    Raises:
-        HTTPException: Возвращает HTTP 401 при отсутствующем или неверном
-            токене и HTTP 503, если серверный токен не настроен.
-    """
-    expected_token = getenv("QUIZ_ADMIN_TOKEN")
-    if not expected_token:
-        raise HTTPException(
-            status_code=503,
-            detail="Доступ администратора не настроен."
-        )
-
-    if credentials is None or not compare_digest(
-        credentials.credentials.encode("utf-8"),
-        expected_token.encode("utf-8")
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Требуется действующий токен администратора.",
-            headers={"WWW-Authenticate": "Bearer"}
-        )   
         
 @app.get(
     "/admin/sessions/{session_id}/report.pdf",
