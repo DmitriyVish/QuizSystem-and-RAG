@@ -8,9 +8,14 @@ from pydantic import BaseModel, StringConstraints
 from typing import Annotated
 from contextlib import asynccontextmanager
 from collections.abc import AsyncGenerator
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, status, Response, Depends 
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
 from reportlab.pdfbase.ttfonts import TTFError
 from reportlab.platypus.doctemplate import LayoutError
 
@@ -26,6 +31,10 @@ from app.storage import (
 
 CLEANUP_INTERVAL_SECONDS = 60
 logger = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+TEMPLATES_DIR = BASE_DIR / "templates"
 
 # отдельная Bearer-схема для административного доступа.
 _admin_bearer = HTTPBearer(auto_error=False, scheme_name="AdminBearer")
@@ -98,8 +107,17 @@ class DraftCreated(BaseModel):
     """
     session_id: str
     
+    
+    
 app = FastAPI(title="QuizSystem", lifespan=lifespan)
 
+app.mount(
+    "/static",
+    StaticFiles(directory=STATIC_DIR),
+    name="static"
+)
+
+templates = Jinja2Templates(directory=TEMPLATES_DIR)
 
 class JoinTokenResponse(BaseModel):
     """Ответ API с токеном входа в викторину.
@@ -163,6 +181,39 @@ def require_admin(
             detail="Требуется действующий токен администратора.",
             headers={"WWW-Authenticate": "Bearer"}
         )   
+        
+@app.get(
+    "/admin",
+    response_class=HTMLResponse,
+    include_in_schema=False
+)
+def admin_page(request: Request) -> HTMLResponse:
+    """Формирует HTML-страницу администратора викторины.
+
+    Загружает шаблон admin.html, обрабатывает наследование
+    базового шаблона и передаёт название приложения в контекст
+    Jinja2.
+
+    Args:
+        request: Входящий HTTP-запрос. Используется для получения
+            параметров приложения и формирования URL ресурсов.
+
+    Returns:
+        HTMLResponse: Сформированная HTML-страница администратора.
+
+    Raises:
+        jinja2.exceptions.TemplateNotFound: Запрошенный шаблон
+            или его родительский шаблон отсутствует.
+        jinja2.exceptions.TemplateSyntaxError: Обнаружена
+            синтаксическая ошибка в шаблоне.
+    """
+    return templates.TemplateResponse(
+        request=request,
+        name="admin.html",
+        context={
+            "app_name": request.app.title,
+        }
+    )
     
 @app.post("/admin/sessions", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_admin)])
 def create_session(quiz: Quiz, request: Request) -> DraftCreated:

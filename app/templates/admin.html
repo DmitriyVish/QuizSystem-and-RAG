@@ -1,0 +1,38 @@
+{#наследование базового шаблона #}
+{% extends "base.html" %}
+
+
+{# Заголовок вкладки браузера #}
+{% block title %}
+    Создание викторины · {{ app_name }}
+{% endblock %}
+
+
+{# Подключение ресурсов страницы администратора #}
+{% block assets %}
+
+    <link rel="stylesheet"  href="{{ url_for('static', path='css/admin.css').path }}">
+    <script src="{{ url_for('static', path='js/admin.js').path }}" defer></script>
+
+{% endblock %}
+
+{# Основное содержимое страницы администратора #}
+{% block content %}
+
+    <h1>Создание викторины</h1>
+    <form id="draft-form" method="post">
+
+        <div class="field">
+            <label for="admin-token">Токен администратора</label>
+            <input id="admin-token" type="password" autocomplete="off" spellcheck="false" required>
+        </div>
+        <div class="field">
+            <label for="quiz-file">Файл викторины</label>
+            <input id="quiz-file" type="file" accept=".json,application/json" required>
+        </div>
+        <button id="create-draft" type="submit" disabled>Создать черновик</button>
+    </form>
+
+    <p id="draft-result" role="status" aria-atomic="true"></p>
+    
+{% endblock %}
