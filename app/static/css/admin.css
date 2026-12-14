@@ -67,3 +67,159 @@ button:disabled { opacity: 0.55; cursor: default; }
 
 #draft-result[data-kind="error"] { color: #942b29; }
 #draft-result[data-kind="success"] { color: #145651; }
+
+/* карточка текущей сессии. */
+.session-card {
+    margin-top: 24px;
+    padding: 24px;
+    background-color: #ffffff;
+    border: 1px solid #dce3eb;
+    border-radius: 12px;
+    box-shadow: 0 2px 8px rgb(0 0 0 / 5%);
+}
+
+/* скрываем карточку при отсутствии сессии. */
+.session-card[hidden] {
+    display: none;
+}
+
+/* заголовок раздела. */
+.session-card h2 {
+    margin: 0 0 16px;
+    font-size: 1.25rem;
+    color: #1e293b;
+}
+
+/* название викторины. */
+.session-title {
+    margin: 0 0 20px;
+    font-size: 1.1rem;
+    font-weight: 600;
+    color: #334155;
+    overflow-wrap: anywhere;
+}
+
+/* список параметров сессии. */
+.session-details {
+    margin: 0;
+}
+
+/* строка с названием и значением параметра. */
+.session-row {
+    display: grid;
+    grid-template-columns: minmax(140px, 1fr) 2fr;
+    align-items: center;
+    gap: 16px;
+    padding: 12px 0;
+    border-bottom: 1px solid #e2e8f0;
+}
+
+/* название параметра. */
+.session-row dt {
+    font-weight: 500;
+    color: #64748b;
+}
+
+/*  значение параметра. */
+.session-row dd {
+    min-width: 0;
+    margin: 0;
+    color: #1e293b;
+    overflow-wrap: anywhere;
+}
+
+/* оформление идентификатора сессии. */
+#session-id {
+    font-family: monospace;
+    font-size: 0.9rem;
+    overflow-wrap: anywhere;
+}
+
+/* базовое оформление статуса. */
+.session-status {
+    display: inline-block;
+    padding: 5px 12px;
+    border-radius: 20px;
+    font-size: 0.875rem;
+    font-weight: 600;
+}
+
+/*  статус черновика. */
+.session-status[data-status="draft"] {
+    background-color: #fef3c7;
+    color: #92400e;
+}
+
+/* статус опубликованной викторины. */
+.session-status[data-status="published"],
+.session-status[data-status="tokenReady"] {
+    background-color: #dcfce7;
+    color: #166534;
+}
+
+/* статус закрытой регистрации. */
+.session-status[data-status="registrationClosed"] {
+    background-color: #dbeafe;
+    color: #1e40af;
+}
+
+/* статус завершённой викторины. */
+.session-status[data-status="finished"] {
+    background-color: #e2e8f0;
+    color: #475569;
+}
+
+/*  область кнопок управления сессией. */
+.session-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 24px;
+}
+
+/* кнопка публикации. */
+#publish-session {
+    padding: 12px 20px;
+    border: none;
+    border-radius: 8px;
+    background-color: #15803d;
+    color: #ffffff;
+    font-size: 1rem;
+    cursor: pointer;
+}
+
+/* наведение на доступную кнопку. */
+#publish-session:hover:not(:disabled) {
+    background-color: #166534;
+}
+
+/* заблокированная кнопка. */
+#publish-session:disabled {
+    background-color: #cbd5e1;
+    color: #475569;
+    cursor: not-allowed;
+}
+
+/* пояснение о времени жизни сессии. */
+.session-hint {
+    margin: 12px 0 0;
+    font-size: 0.875rem;
+    line-height: 1.5;
+    color: #64748b;
+}
+
+/*адаптация карточки для мобильных устройств. */
+@media (max-width: 600px) {
+    .session-card {
+        padding: 16px;
+    }
+
+    .session-row {
+        grid-template-columns: 1fr;
+        gap: 6px;
+    }
+
+    #publish-session {
+        width: 100%;
+    }
+}

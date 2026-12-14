@@ -5,6 +5,14 @@ const fileInput = document.querySelector("#quiz-file");
 const submitButton = document.querySelector("#create-draft");
 const result = document.querySelector("#draft-result");
 
+// элементы карточки текущей сессии.
+const sessionCard = document.querySelector("#session-card");
+const sessionTitle = document.querySelector("#session-title");
+const sessionStatus = document.querySelector("#session-status");
+const sessionQuestionCount = document.querySelector("#session-question-count");
+const sessionIdElement = document.querySelector("#session-id");
+const publishButton = document.querySelector("#publish-session");
+
 /**
  * Показывает состояние запроса рядом с формой.
  * @param {string} message Текст для администратора.
@@ -138,9 +146,6 @@ async function createDraft(event) {
     }
 }
 
-form.addEventListener("submit", createDraft);
-submitButton.disabled = false;
-
 /**
  * Состояние административной страницы викторины.
  *
@@ -166,18 +171,19 @@ const adminState = {
     isLoading: false,
 };
 
-// сохраняем информацию о созданном черновике.
-
 /**
- * Обновляет состояние страницы после успешного создания черновика.
+ * Сохраняет информацию об успешно созданном черновике
+ * и обновляет карточку текущей сессии.
  *
- * Сохраняет идентификатор сессии, название викторины и количество
- * вопросов. Сбрасывает токен регистрации предыдущей сессии.
+ * При создании нового черновика сбрасывает токен регистрации
+ * предыдущей сессии и устанавливает статус draft.
  *
- * @param {string} sessionId Идентификатор сессии, полученный от сервера.
- * @param {string} quizTitle Название проверенной викторины.
- * @param {number} questionCount Количество вопросов викторины.
- * @returns {void} Функция изменяет состояние страницы без возврата значения.
+ * @param {string} sessionId Идентификатор созданной сессии.
+ * @param {string} quizTitle Название викторины.
+ * @param {number} questionCount Количество вопросов.
+ * @returns {void} Обновляет состояние страницы и карточку сессии.
+ * @throws {TypeError} Если при отображении карточки отсутствуют
+ *     обязательные HTML-элементы.
  */
 function setDraftState(sessionId, quizTitle, questionCount) {
     adminState.sessionId = sessionId;
@@ -185,6 +191,9 @@ function setDraftState(sessionId, quizTitle, questionCount) {
     adminState.questionCount = questionCount;
     adminState.joinToken = null;
     adminState.status = "draft";
+
+    // отображаем обновлённое состояние сессии.
+    renderSession();
 }
 
 // централизованное управление состоянием загрузки.
@@ -205,3 +214,59 @@ function setLoading(isLoading) {
     adminState.isLoading = isLoading;
     submitButton.disabled = isLoading;
 }
+
+// отображаемые названия состояний сессии.
+
+/**
+ * Сопоставляет внутренние состояния административной страницы
+ * с названиями статусов, отображаемыми пользователю.
+ *
+ * @type {Readonly<Record<AdminState["status"], string>>}
+ */
+const SESSION_STATUS_LABELS = Object.freeze({
+    empty: "Сессия отсутствует",
+    draft: "Черновик",
+    published: "Опубликована",
+    tokenReady: "Регистрация открыта",
+    registrationClosed: "Регистрация закрыта",
+    finished: "Завершена",
+});
+
+// отображение текущего состояния сессии.
+
+/**
+ * Обновляет карточку викторины на основании текущего состояния
+ * административной страницы.
+ *
+ * При отсутствии сессии скрывает карточку.
+ * При наличии сессии отображает название викторины,
+ * количество вопросов, идентификатор и текущий статус.
+ *
+ * Текстовые данные устанавливаются через textContent,
+ * чтобы содержимое загруженного файла отображалось как текст.
+ *
+ * Функция использует объект adminState и ссылки на элементы DOM.
+ * Сетевые запросы не выполняет.
+ *
+ * @returns {void} Обновляет HTML-элементы административной страницы.
+ * @throws {TypeError} Если обязательные элементы карточки
+ *     отсутствуют в HTML-разметке.
+ */
+function renderSession() {    
+    const hasSession = adminState.sessionId !== null;    
+    sessionCard.hidden = !hasSession;   
+    if (!hasSession) {
+        return;
+    }
+    
+    sessionTitle.textContent = adminState.quizTitle ?? "";    
+    sessionQuestionCount.textContent = String(adminState.questionCount);   
+    sessionIdElement.textContent = adminState.sessionId;    
+    sessionStatus.textContent = SESSION_STATUS_LABELS[adminState.status];    
+    sessionStatus.dataset.status = adminState.status;    
+    publishButton.disabled = true;
+}
+
+form.addEventListener("submit", createDraft);
+renderSession();
+submitButton.disabled = false;

@@ -34,5 +34,66 @@
     </form>
 
     <p id="draft-result" role="status" aria-atomic="true"></p>
+        
+    <!-- карточка текущей сессии викторины. -->
+    <section
+    id="session-card"
+    class="session-card"
+    aria-labelledby="session-heading"
+    hidden
+>
+<!-- Заголовок раздела. -->
+<h2 id="session-heading">
+        Текущая сессия
+    </h2>
+
+    <!-- Название загруженной викторины. -->
+    <h3 id="session-title" class="session-title"></h3>
+
+    <!-- Основная информация о сессии. -->
+    <dl class="session-details">
+
+        <div class="session-row">
+            <dt>Статус</dt>
+            <dd>
+                <span
+                    id="session-status"
+                    class="session-status"
+                    ></span>
+                </dd>
+        </div>
+
+        <div class="session-row">
+            <dt>Количество вопросов</dt>
+            <dd id="session-question-count"></dd>
+        </div>
+        
+        <div class="session-row">
+            <dt>ID сессии</dt>
+            <dd>
+                <code id="session-id"></code>
+            </dd>
+        </div>
+
+    </dl>
+
+    <!-- действия администратора. -->
+    <div class="session-actions">
+        <button
+            id="publish-session"
+            type="button"
+            disabled
+            >
+            Опубликовать викторину
+        </button>
+    </div>
     
+    <!-- Информация о времени жизни сессии. -->
+    <p class="session-hint">
+        После публикации викторина будет доступна участникам
+        в течение 6 часов или до её завершения администратором.
+    </p>
+    
+</section>
+
 {% endblock %}
