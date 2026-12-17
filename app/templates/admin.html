@@ -78,15 +78,51 @@
     </dl>
 
     <!-- действия администратора. -->
-    <div class="session-actions">
-        <button
-            id="publish-session"
-            type="button"
-            disabled
-            >
-            Опубликовать викторину
-        </button>
+   
+<div class="session-actions">
+
+    <!-- Существующая кнопка публикации. -->
+    <button
+        id="publish-session"
+        type="button"
+        disabled
+    >
+        Опубликовать викторину
+    </button>
+
+    <!--  повторное получение токена регистрации. -->
+    <button
+        id="retry-token"
+        type="button"
+        hidden
+        disabled
+    >
+        Получить токен регистрации
+    </button>
+
+</div>
+
+<!-- область отображения токена регистрации. -->
+<section
+    id="token-panel"
+    class="token-panel"
+    aria-labelledby="token-heading"
+    hidden
+>
+    <h3 id="token-heading">
+        Токен регистрации
+    </h3>
+
+    <p class="token-description">
+        Передайте этот токен участникам для подключения к викторине.
+    </p>
+
+    <!-- Значение токена будет установлено через JavaScript. -->
+    <div class="token-container">
+        <code id="join-token" class="join-token"></code>
     </div>
+
+</section>
     
     <!-- Информация о времени жизни сессии. -->
     <p class="session-hint">

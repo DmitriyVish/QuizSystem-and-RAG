@@ -13,6 +13,11 @@ const sessionQuestionCount = document.querySelector("#session-question-count");
 const sessionIdElement = document.querySelector("#session-id");
 const publishButton = document.querySelector("#publish-session");
 
+// элементы управления токеном регистрации.
+const tokenPanel = document.querySelector("#token-panel");
+const tokenValue = document.querySelector("#join-token");
+const retryButton = document.querySelector("#retry-token");
+
 
 /**
  * Представляет ошибку при выполнении административного HTTP-запроса.
@@ -310,8 +315,8 @@ async function createDraft(event) {
  * @property {string|null} quizTitle Название викторины.
  * @property {number} questionCount Количество вопросов викторины.
  * @property {string|null} joinToken Токен регистрации участников.
- * @property {"empty"|"draft"|"published"|"tokenReady"|"registrationClosed"|"finished"} status
- *     Текущее состояние сессии в интерфейсе.
+ * @property {"empty"|"draft"|"unconfirmed"|"published"|"tokenReady"|"registrationClosed"|"finished"} status
+ *    текущее состояние сессии, включая неподтверждённую публикацию.
  * @property {boolean} isLoading Признак выполнения операции.
  */
 
@@ -393,26 +398,28 @@ function setLoading(isLoading) {
 const SESSION_STATUS_LABELS = Object.freeze({
     empty: "Сессия отсутствует",
     draft: "Черновик",
+    // сервер мог выполнить публикацию без получения ответа клиентом.
+    unconfirmed: "Публикация не подтверждена",
     published: "Опубликована",
-    tokenReady: "Регистрация открыта",
+    // получение токена подтверждает его доступность.
+    tokenReady: "Токен получен",
     registrationClosed: "Регистрация закрыта",
-    finished: "Завершена",
+    finished: "Завершена"
 });
 
-// управление карточкой и доступностью публикации.
+// отображение карточки с токеном регистрации.
 
 /**
  * Обновляет карточку текущей сессии викторины.
  *
- * Отображает название викторины, количество вопросов,
- * идентификатор сессии и её текущий статус.
+ * Управляет видимостью карточки, доступностью публикации,
+ * отображением токена регистрации и доступностью кнопки
+ * его повторного получения.
  *
- * Разрешает публикацию только при наличии черновика
- * и отсутствии выполняющихся операций.
+ * При создании нового черновика очищает ранее отображаемый
+ * токен регистрации.
  *
- * При отсутствии сессии скрывает карточку.
- *
- * @returns {void} Обновляет HTML-элементы страницы.
+ * @returns {void} Обновляет элементы административной страницы.
  *
  * @throws {TypeError} Если обязательные HTML-элементы
  *     отсутствуют в DOM документа.
@@ -420,54 +427,239 @@ const SESSION_STATUS_LABELS = Object.freeze({
 function renderSession() {
     // Проверяем наличие текущей сессии.
     const hasSession = adminState.sessionId !== null;
+
     // Управляем видимостью карточки.
     sessionCard.hidden = !hasSession;
-    // определяем доступность кнопки публикации.
+
+    // Определяем доступность кнопки публикации.
     publishButton.disabled =
         !hasSession ||
         adminState.status !== "draft" ||
         adminState.isLoading;
 
-    // При отсутствии сессии прекращаем выполнение функции.
+    // проверяем наличие полученного токена.
+    const ready = adminState.status === "tokenReady";
+
+    // отображаем панель только после получения токена.
+    tokenPanel.hidden = !ready;
+
+    // отображаем токен или очищаем его значение.
+    tokenValue.textContent = ready
+        ? adminState.joinToken
+        : "";
+
+    // определяем видимость кнопки повторного получения.
+    retryButton.hidden = ![
+        "published",
+        "unconfirmed",
+    ].includes(adminState.status);
+
+    // блокируем кнопку во время запроса.
+    retryButton.disabled = adminState.isLoading;
+
+    // При отсутствии сессии прекращаем выполнение.
     if (!hasSession) {
         return;
     }
+
     // Отображаем название викторины.
     sessionTitle.textContent = adminState.quizTitle ?? "";
+
     // Отображаем количество вопросов.
     sessionQuestionCount.textContent = String(
         adminState.questionCount
     );
-    // Отображаем идентификатор сессии.
+
+    // Отображаем ID сессии.
     sessionIdElement.textContent = adminState.sessionId;
-    // Отображаем название текущего статуса.
+
+    // Отображаем текущий статус.
     sessionStatus.textContent =
         SESSION_STATUS_LABELS[adminState.status];
+
     // Обновляем CSS-оформление статуса.
-    sessionStatus.dataset.status = adminState.status;  
+    sessionStatus.dataset.status = adminState.status;
 }
 
-// публикация текущего черновика викторины.
+// получение токена регистрации через FastAPI.
 
 /**
- * Публикует текущий черновик викторины через административный API.
+ * Запрашивает токен регистрации участников для указанной сессии.
  *
- * Проверяет наличие сессии, её текущий статус и токен
- * администратора. Предотвращает повторную отправку запроса
- * во время выполнения другой операции.
+ * Выполняет авторизованный GET-запрос к административному API
+ * и проверяет наличие непустого строкового поля join_token
+ * в полученном JSON-ответе.
  *
- * Отправляет POST-запрос на публикацию викторины.
- * После получения HTTP 204 No Content переводит интерфейс
+ * Самостоятельно не изменяет состояние страницы и HTML-элементы.
+ *
+ * @param {string} sessionId Идентификатор опубликованной сессии.
+ * @param {string} token Токен авторизации администратора.
+ *
+ * @returns {Promise<string>} Токен регистрации участников.
+ *
+ * @throws {AdminRequestError} Если сервер отклонил запрос,
+ *     произошла сетевая ошибка, токен недоступен или ответ
+ *     не содержит корректного поля join_token.
+ */
+async function getJoinToken(sessionId, token) {
+    // Формируем адрес получения токена.
+    const path = `/admin/sessions/${encodeURIComponent(sessionId)}/join-token`;
+    // Выполняем GET-запрос через существующую функцию.
+    const data = await adminRequest(path, token);
+    // Проверяем наличие корректного токена в ответе сервера.
+    if (
+        typeof data?.join_token !== "string" ||
+        !data.join_token.trim()
+    ) {
+        throw new AdminRequestError(
+            "Сервер не вернул токен регистрации."
+        );
+    }
+
+    // Возвращаем проверенное значение.
+    return data.join_token.trim();
+}
+
+// получение токена и обновление состояния страницы.
+
+/**
+ * Получает токен регистрации текущей сессии и отображает его
+ * в административном интерфейсе.
+ *
+ * Выполняется после публикации или при повторном запросе
+ * токена администратором.
+ *
+ * Предотвращает параллельное выполнение операций.
+ * При успешном получении сохраняет токен в adminState
+ * и устанавливает состояние tokenReady.
+ *
+ * Если публикация ранее не была подтверждена и сервер
+ * возвращает 404, восстанавливает возможность публикации
+ * с предупреждением для администратора.
+ *
+ * @param {boolean} [justPublished=false] Признак вызова сразу
+ *     после подтверждённой успешной публикации викторины.
+ *
+ * @returns {Promise<void>} Завершается после получения токена
+ *     или обработки ошибки и обновления интерфейса.
+ */
+async function loadJoinToken(justPublished = false) {
+    // Получаем текущее состояние сессии.
+    const { sessionId, status, isLoading } = adminState;
+
+    // Проверяем возможность получения токена.
+    if (
+        isLoading ||
+        !sessionId ||
+        (status !== "published" && status !== "unconfirmed")
+    ) {
+        return;
+    }
+
+    // Получаем актуальный токен администратора.
+    const token = tokenInput.value.trim();
+
+    // Проверяем наличие административного токена.
+    if (!token) {
+        showResult(
+            "Введи токен администратора.",
+            "error"
+        );
+
+        tokenInput.focus();
+        return;
+    }
+
+    // Блокируем повторные запросы.
+    setLoading(true);
+
+    // Уведомляем администратора о начале операции.
+    showResult(
+        "Получаем токен регистрации…",
+        "pending"
+    );
+
+    try {
+        // Получаем токен через административный API.
+        adminState.joinToken = await getJoinToken(
+            sessionId,
+            token
+        );
+
+        // Обновляем состояние страницы.
+        adminState.status = "tokenReady";
+
+        // Формируем сообщение в зависимости от сценария.
+        showResult(
+            justPublished
+                ? "Викторина опубликована. Регистрация открыта."
+                : "Токен регистрации получен.",
+            "success"
+        );
+
+    } catch (error) {
+        // Обрабатываем отсутствие токена после
+        // неподтверждённой публикации.
+        if (
+            status === "unconfirmed" &&
+            error instanceof AdminRequestError &&
+            error.status === 404
+        ) {
+            // Разрешаем вручную повторить публикацию.
+            adminState.status = "draft";
+
+            showResult(
+                "Токен недоступен. Проверь сессию перед повторной публикацией.",
+                "error"
+            );
+
+            return;
+        }
+
+        // Получаем описание ошибки API.
+        const detail = error instanceof AdminRequestError
+            ? error.message
+            : "Ошибка получения токена.";
+
+        // Сохраняем информацию о результате публикации.
+        const prefix = status === "published"
+            ? "Викторина опубликована."
+            : "Публикация не подтверждена.";
+
+        // Выводим сообщение администратору.
+        showResult(
+            `${prefix} ${detail}`,
+            "error"
+        );
+
+    } finally {
+        // Восстанавливаем доступность элементов управления.
+        setLoading(false);
+    }
+}
+
+
+// публикация с автоматическим получением токена.
+
+/**
+ * Публикует текущий черновик викторины и инициирует
+ * получение токена регистрации участников.
+ *
+ * После успешного ответа HTTP 204 переводит сессию
  * в состояние published.
  *
- * Ошибки авторизации, сетевые ошибки и ошибки API
- * обрабатываются внутри функции.
+ * Если результат публикации неизвестен или сервер сообщил
+ * о конфликте HTTP 409, пытается проверить доступность
+ * токена без повторной отправки POST-запроса.
  *
- * @returns {Promise<void>} Завершается после обработки
- *     результата публикации и обновления интерфейса.
+ * Ошибки авторизации и другие ошибки API обрабатываются
+ * внутри функции.
+ *
+ * @returns {Promise<void>} Завершается после публикации
+ *     и попытки получения токена регистрации.
  */
 async function publishSession() {
-    // Получаем необходимые свойства текущего состояния.
+    // Получаем необходимые свойства состояния.
     const { sessionId, status, isLoading } = adminState;
 
     // Проверяем возможность публикации.
@@ -475,7 +667,7 @@ async function publishSession() {
         return;
     }
 
-    // Получаем актуальный токен администратора.
+    // Получаем токен администратора.
     const token = tokenInput.value.trim();
 
     // Проверяем наличие токена.
@@ -485,23 +677,20 @@ async function publishSession() {
             "error"
         );
 
-        // Перемещаем курсор в поле ввода токена.
         tokenInput.focus();
-
         return;
     }
 
-    // Блокируем повторное выполнение операции.
+    // Блокируем повторную отправку.
     setLoading(true);
 
-    // Уведомляем администратора о начале публикации.
     showResult(
         "Публикуем викторину…",
         "pending"
     );
 
     try {
-        // Отправляем запрос на публикацию текущей сессии.
+        // Отправляем запрос публикации.
         const data = await adminRequest(
             `/admin/sessions/${encodeURIComponent(sessionId)}/publish`,
             token,
@@ -510,59 +699,62 @@ async function publishSession() {
             }
         );
 
-        // Ожидаем HTTP 204, который adminRequest преобразует в null.
-        if (data !== null) {
+        // различаем подтверждённую публикацию
+        // и неожиданный успешный ответ сервера.
+        adminState.status = data === null
+            ? "published"
+            : "unconfirmed";
+
+    } catch (error) {
+        //  проверяем ситуации, при которых
+        // публикация могла быть выполнена ранее.
+        if (
+            error instanceof AdminRequestError &&
+            (
+                error.status === null ||
+                error.status === 409 ||
+                (
+                    error.status >= 200 &&
+                    error.status < 300
+                )
+            )
+        ) {
+            // Проверим доступность токена после завершения запроса.
+            adminState.status = "unconfirmed";
+
+        } else {
+            // Обрабатываем остальные ошибки.
             showResult(
-                "Неожиданный ответ сервера. Публикация не подтверждена.",
+                error instanceof AdminRequestError
+                    ? error.message
+                    : "Ошибка публикации викторины.",
                 "error"
             );
 
             return;
         }
 
-        // Изменяем состояние после подтверждения публикации.
-        adminState.status = "published";
-
-        // Отображаем сообщение об успешной операции.
-        showResult(
-            "Викторина опубликована. Регистрация открыта.",
-            "success"
-        );
-
-    } catch (error) {
-        // Обрабатываем ошибки административного API.
-        if (error instanceof AdminRequestError) {
-
-            // При отсутствии ответа результат публикации неизвестен.
-            const message = error.status === null
-                ? "Ответ сервера не получен. Публикация не подтверждена."
-                : error.message;
-
-            showResult(message, "error");
-
-        } else {
-            // Регистрируем непредвиденную ошибку в консоли.
-            console.error(
-                "Ошибка публикации викторины.",
-                error
-            );
-
-            showResult(
-                "Не удалось подтвердить публикацию.",
-                "error"
-            );
-        }
-
     } finally {
-        // Снимаем блокировку и обновляем карточку сессии.
+        // Завершаем операцию публикации.
         setLoading(false);
     }
+
+    // автоматически запрашиваем токен регистрации.
+    await loadJoinToken(
+        adminState.status === "published"
+    );
 }
 
 // Регистрация обработчика создания черновика.
 form.addEventListener("submit", createDraft);
-// регистрация обработчика публикации викторины.
+// Регистрация обработчика публикации.
 publishButton.addEventListener("click", publishSession);
+// повторное получение токена регистрации.
+retryButton.addEventListener(
+    "click",
+    () => loadJoinToken()
+);
+
 // Первоначальное отображение состояния страницы.
 renderSession();
 // Активируем кнопку создания черновика.

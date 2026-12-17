@@ -223,3 +223,103 @@ button:disabled { opacity: 0.55; cursor: default; }
         width: 100%;
     }
 }
+
+/* панель токена регистрации. */
+.token-panel {
+    margin-top: 24px;
+    padding: 20px;
+    background-color: #f0fdf4;
+    border: 1px solid #bbf7d0;
+    border-radius: 10px;
+}
+
+/* скрытие элементов до получения токена. */
+.token-panel[hidden],
+#retry-token[hidden] {
+    display: none;
+}
+
+/* заголовок панели токена. */
+.token-panel h3 {
+    margin: 0 0 10px;
+    font-size: 1.1rem;
+    color: #166534;
+}
+
+/* пояснение для администратора. */
+.token-description {
+    margin: 0 0 16px;
+    font-size: 0.95rem;
+    line-height: 1.5;
+    color: #475569;
+}
+
+/* контейнер значения токена. */
+.token-container {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 16px;
+    background-color: #ffffff;
+    border: 1px solid #bbf7d0;
+    border-radius: 8px;
+}
+
+/* оформление самого токена. */
+.join-token {
+    min-width: 0;
+    font-family: monospace;
+    font-size: 1.1rem;
+    font-weight: 600;
+    color: #166534;
+    overflow-wrap: anywhere;
+    user-select: all;
+}
+
+/* кнопка повторного получения токена. */
+#retry-token {
+    padding: 12px 20px;
+    border: 1px solid #2563eb;
+    border-radius: 8px;
+    background-color: #ffffff;
+    color: #1d4ed8;
+    font-size: 1rem;
+    cursor: pointer;
+}
+
+/* оформление при наведении. */
+#retry-token:hover:not(:disabled) {
+    background-color: #eff6ff;
+}
+
+/* оформление заблокированной кнопки. */
+#retry-token:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+/*  адаптация для мобильных устройств. */
+@media (max-width: 600px) {
+    .token-panel {
+        padding: 16px;
+    }
+
+    .token-container {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .join-token {
+        font-size: 1rem;
+    }
+
+    #retry-token {
+        width: 100%;
+    }
+}
+
+/* результат публикации пока неизвестен. */
+.session-status[data-status="unconfirmed"] {
+    background-color: #ffedd5;
+    color: #9a3412;
+}
