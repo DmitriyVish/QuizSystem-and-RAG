@@ -13,6 +13,34 @@ const sessionQuestionCount = document.querySelector("#session-question-count");
 const sessionIdElement = document.querySelector("#session-id");
 const publishButton = document.querySelector("#publish-session");
 
+
+/**
+ * Представляет ошибку при выполнении административного HTTP-запроса.
+ *
+ * Сохраняет сообщение для пользователя и HTTP-статус ответа.
+ * Если сервер не вернул ответ, статус принимает значение null.
+ *
+ * @extends Error
+ */
+class AdminRequestError extends Error {
+
+    /**
+     * Создаёт исключение административного запроса.
+     *
+     * @param {string} message Описание возникшей ошибки.
+     * @param {number|null} [status=null] HTTP-статус ответа сервера.
+     *     При отсутствии ответа сервера используется null.
+     */
+    constructor(message, status = null) {
+        // Вызываем конструктор родительского класса Error.
+        super(message);
+        // Устанавливаем название собственного типа ошибки.
+        this.name = "AdminRequestError";
+        // Сохраняем HTTP-статус.
+        this.status = status;
+    }
+}
+
 /**
  * Показывает состояние запроса рядом с формой.
  * @param {string} message Текст для администратора.
@@ -25,56 +53,169 @@ function showResult(message, kind) {
 }
 
 /**
- * Преобразует ответ FastAPI в текст для формы.
- * @param {number} status HTTP-статус ответа.
- * @param {unknown} detail Поле detail из JSON-ответа.
- * @returns {string} Сообщение для администратора.
+ * Преобразует описание ошибки FastAPI в текст для администратора.
+ *
+ * Поддерживает строковые сообщения HTTPException
+ * и массивы ошибок валидации Pydantic.
+ *
+ * Если сервер не предоставил описание ошибки,
+ * формирует сообщение на основании HTTP-статуса.
+ *
+ * @param {number} status HTTP-статус ответа сервера.
+ * @param {unknown} detail Значение поля detail из JSON-ответа FastAPI.
+ * @returns {string} Подготовленное сообщение для отображения в интерфейсе.
  */
 function describeApiError(status, detail) {
+    // Обрабатываем строковое сообщение HTTPException.
     if (typeof detail === "string" && detail) {
         return detail;
     }
 
+    // Обрабатываем массив ошибок валидации Pydantic.
     if (Array.isArray(detail) && detail.length > 0) {
         return detail.map(({ loc, msg }) => {
-            const field = Array.isArray(loc) ? loc.slice(1).join(" → ") : "";
+            const field = Array.isArray(loc)
+                ? loc.slice(1).join(" → ")
+                : "";
+
             return field ? `${field}: ${msg}` : msg;
         }).join("\n");
     }
 
-    return `Сервер не смог создать черновик (HTTP ${status}).`;
+    // сообщение подходит для разных операций.
+    return `Сервер не смог выполнить запрос (HTTP ${status}).`;
 }
+
+/**
+ * Выполняет HTTP-запрос к административному API QuizSystem.
+ *
+ * Формирует заголовок Bearer-авторизации, при необходимости
+ * добавляет Content-Type для JSON и отправляет запрос серверу.
+ *
+ * Поддерживает ответы в виде JSON-объекта и пустые ответы
+ * со статусом HTTP 204 No Content.
+ *
+ * @param {string} path Относительный путь административного API.
+ * @param {string} token Токен авторизации администратора.
+ * @param {Object} [options={}] Дополнительные параметры запроса.
+ * @param {"GET"|"POST"} [options.method="GET"] HTTP-метод запроса.
+ * @param {string} [options.body] Тело запроса в формате JSON-строки.
+ *
+ * @returns {Promise<Record<string, unknown>|null>}
+ *     Объект с данными, полученными от сервера,
+ *     или null при успешном ответе HTTP 204.
+ *
+ * @throws {AdminRequestError} Если отсутствует токен администратора,
+ *     запрос не удалось отправить, сервер вернул ошибочный HTTP-статус
+ *     или успешный ответ содержит некорректные данные.
+ */
+async function adminRequest(path, token, {method = "GET", body} = {}) {
+    // Проверяем наличие административного токена.
+    if (!token.trim()) {
+        throw new AdminRequestError(
+            "Введи токен администратора."
+        );
+    }
+
+    // Объявляем переменную для ответа сервера.
+    let response;
+
+    try {
+        // Создаём объект HTTP-заголовков.
+        const headers = new Headers();
+
+        // Добавляем токен авторизации администратора.
+        headers.set(
+            "Authorization",
+            `Bearer ${token.trim()}`
+        );
+
+        // Указываем формат данных при наличии тела запроса.
+        if (body !== undefined) {
+            headers.set(
+                "Content-Type",
+                "application/json"
+            );
+        }
+
+        // Отправляем HTTP-запрос серверу.
+        response = await fetch(path, {
+            method,
+            headers,
+            body,
+            mode: "same-origin",
+        });
+
+    } catch {
+        // Обрабатываем ошибки подготовки и отправки запроса.
+        throw new AdminRequestError(
+            "Не удалось связаться с сервером."
+        );
+    }
+
+    // Успешный ответ без содержимого.
+    if (response.status === 204) {
+        return null;
+    }
+
+    // Пытаемся преобразовать ответ сервера в объект JavaScript.
+    const data = await response.json().catch(() => null);
+
+    // Обрабатываем ошибочные HTTP-статусы.
+    if (!response.ok) {
+        throw new AdminRequestError(
+            describeApiError(response.status, data?.detail),
+            response.status
+        );
+    }
+
+    // Проверяем структуру успешного ответа сервера.
+    if (
+        data === null ||
+        typeof data !== "object" ||
+        Array.isArray(data)
+    ) {
+        throw new AdminRequestError(
+            "Сервер вернул некорректный ответ.",
+            response.status
+        );
+    }
+
+    // Возвращаем полученные данные вызывающей функции.
+    return data;
+}
+
 
 /**
  * Создаёт черновик викторины из выбранного JSON-файла.
  *
- * Проверяет наличие административного токена и файла,
- * читает содержимое файла, проверяет синтаксис JSON
- * и отправляет данные на сервер.
+ * Проверяет заполнение формы, читает содержимое файла,
+ * проверяет синтаксис JSON и отправляет данные через adminRequest().
  *
  * После успешного создания черновика сохраняет информацию
- * о сессии в состоянии административной страницы.
+ * о сессии и обновляет карточку викторины.
+ *
+ * Ошибки чтения файла, синтаксиса JSON и административного API
+ * обрабатываются внутри функции.
  *
  * @param {SubmitEvent} event Событие отправки формы.
- * @returns {Promise<void>} Завершается после обработки запроса
- *     и обновления состояния интерфейса.
- *
- * @throws {SyntaxError} При некорректном синтаксисе JSON.
- *     Исключение обрабатывается внутри функции.
- * @throws {TypeError} При сетевой ошибке запроса fetch.
- *     Исключение обрабатывается внутри функции.
+ * @returns {Promise<void>} Завершается после обработки операции
+ *     и восстановления доступности кнопки создания черновика.
  */
 async function createDraft(event) {
+    // Отменяем стандартную отправку HTML-формы.
     event.preventDefault();
 
-    // проверяем состояние выполняемой операции.
+    // Предотвращаем повторную отправку запроса.
     if (adminState.isLoading) {
         return;
     }
 
+    // Получаем токен администратора и выбранный файл.
     const token = tokenInput.value.trim();
     const file = fileInput.files?.[0];
 
+    // Проверяем обязательные поля.
     if (!token || !file) {
         showResult(
             "Введи токен администратора и выбери JSON-файл.",
@@ -83,37 +224,33 @@ async function createDraft(event) {
         return;
     }
 
-    // включаем состояние загрузки.
+    // Блокируем повторное выполнение операции.
     setLoading(true);
 
     showResult("Создаём черновик…", "pending");
 
     try {
+        // Читаем содержимое файла.
         const rawJson = await file.text();
 
-        // сохраняем результат преобразования JSON.
+        // Проверяем синтаксис JSON.
         const quiz = JSON.parse(rawJson);
 
-        const response = await fetch("/admin/sessions", {
-            method: "POST",
-            headers: {
-                "Authorization": `Bearer ${token}`,
-                "Content-Type": "application/json",
-            },
-            body: rawJson,
-        });
+        //  используем универсальную функцию запроса.
+        const data = await adminRequest(
+            "/admin/sessions",
+            token,
+            {
+                method: "POST",
+                body: rawJson,
+            }
+        );
 
-        const data = await response.json().catch(() => null);
-
-        if (!response.ok) {
-            showResult(
-                describeApiError(response.status, data?.detail),
-                "error"
-            );
-            return;
-        }
-
-        if (typeof data?.session_id !== "string" || !data.session_id) {
+        //  проверяем наличие непустого ID сессии.
+        if (
+            typeof data?.session_id !== "string" ||
+            !data.session_id.trim()
+        ) {
             showResult(
                 "Сервер вернул ответ без ID сессии.",
                 "error"
@@ -121,27 +258,46 @@ async function createDraft(event) {
             return;
         }
 
-        // сохраняем состояние после успешной проверки сервером.
+        // Сохраняем состояние созданного черновика.
         setDraftState(
             data.session_id,
             quiz.title.trim(),
             quiz.questions.length
         );
 
+        // Уведомляем администратора об успешном создании.
         showResult(
             `Черновик создан. ID сессии: ${data.session_id}`,
             "success"
         );
 
     } catch (error) {
-        const message = error instanceof SyntaxError
-            ? "Файл содержит некорректный JSON."
-            : "Не удалось прочитать файл или связаться с сервером.";
+        // обрабатываем ошибки синтаксиса JSON.
+        if (error instanceof SyntaxError) {
+            showResult(
+                "Файл содержит некорректный JSON.",
+                "error"
+            );
 
-        showResult(message, "error");
+        // обрабатываем ошибки административного API.
+        } else if (error instanceof AdminRequestError) {
+            showResult(error.message, "error");
+
+        // обрабатываем непредвиденные ошибки.
+        } else {
+            console.error(
+                "Ошибка создания черновика.",
+                error
+            );
+
+            showResult(
+                "Не удалось прочитать файл или обновить страницу.",
+                "error"
+            );
+        }
 
     } finally {
-        // снимаем состояние загрузки при любом результате.
+        // Восстанавливаем доступность кнопки.
         setLoading(false);
     }
 }
