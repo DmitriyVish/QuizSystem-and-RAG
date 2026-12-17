@@ -352,23 +352,34 @@ function setDraftState(sessionId, quizTitle, questionCount) {
     renderSession();
 }
 
-// централизованное управление состоянием загрузки.
+// управление состоянием загрузки всей страницы.
 
 /**
- * Изменяет состояние загрузки административной страницы.
+ * Устанавливает состояние выполнения административной операции.
  *
- * Блокирует кнопку создания черновика на время выполнения
- * операции и восстанавливает её доступность после завершения.
- * Предотвращает повторную отправку формы во время обработки.
+ * Во время выполнения запроса блокирует создание нового
+ * черновика и публикацию текущей викторины.
+ *
+ * После завершения операции обновляет доступность кнопок
+ * с учётом текущего состояния сессии.
  *
  * @param {boolean} isLoading Признак выполнения операции.
  *     true — операция выполняется.
  *     false — операция завершена.
- * @returns {void} Изменяет состояние страницы и доступность кнопки.
+ *
+ * @returns {void} Обновляет состояние страницы
+ *     и доступность элементов управления.
+ *
+ * @throws {TypeError} Если обязательные элементы управления
+ *     отсутствуют в DOM документа.
  */
 function setLoading(isLoading) {
+    // Сохраняем состояние загрузки.
     adminState.isLoading = isLoading;
+    // Управляем кнопкой создания черновика.
     submitButton.disabled = isLoading;
+    //  обновляем карточку и кнопку публикации.
+    renderSession();
 }
 
 // отображаемые названия состояний сессии.
@@ -388,41 +399,171 @@ const SESSION_STATUS_LABELS = Object.freeze({
     finished: "Завершена",
 });
 
-// отображение текущего состояния сессии.
+// управление карточкой и доступностью публикации.
 
 /**
- * Обновляет карточку викторины на основании текущего состояния
- * административной страницы.
+ * Обновляет карточку текущей сессии викторины.
+ *
+ * Отображает название викторины, количество вопросов,
+ * идентификатор сессии и её текущий статус.
+ *
+ * Разрешает публикацию только при наличии черновика
+ * и отсутствии выполняющихся операций.
  *
  * При отсутствии сессии скрывает карточку.
- * При наличии сессии отображает название викторины,
- * количество вопросов, идентификатор и текущий статус.
  *
- * Текстовые данные устанавливаются через textContent,
- * чтобы содержимое загруженного файла отображалось как текст.
+ * @returns {void} Обновляет HTML-элементы страницы.
  *
- * Функция использует объект adminState и ссылки на элементы DOM.
- * Сетевые запросы не выполняет.
- *
- * @returns {void} Обновляет HTML-элементы административной страницы.
- * @throws {TypeError} Если обязательные элементы карточки
- *     отсутствуют в HTML-разметке.
+ * @throws {TypeError} Если обязательные HTML-элементы
+ *     отсутствуют в DOM документа.
  */
-function renderSession() {    
-    const hasSession = adminState.sessionId !== null;    
-    sessionCard.hidden = !hasSession;   
+function renderSession() {
+    // Проверяем наличие текущей сессии.
+    const hasSession = adminState.sessionId !== null;
+    // Управляем видимостью карточки.
+    sessionCard.hidden = !hasSession;
+    // определяем доступность кнопки публикации.
+    publishButton.disabled =
+        !hasSession ||
+        adminState.status !== "draft" ||
+        adminState.isLoading;
+
+    // При отсутствии сессии прекращаем выполнение функции.
     if (!hasSession) {
         return;
     }
-    
-    sessionTitle.textContent = adminState.quizTitle ?? "";    
-    sessionQuestionCount.textContent = String(adminState.questionCount);   
-    sessionIdElement.textContent = adminState.sessionId;    
-    sessionStatus.textContent = SESSION_STATUS_LABELS[adminState.status];    
-    sessionStatus.dataset.status = adminState.status;    
-    publishButton.disabled = true;
+    // Отображаем название викторины.
+    sessionTitle.textContent = adminState.quizTitle ?? "";
+    // Отображаем количество вопросов.
+    sessionQuestionCount.textContent = String(
+        adminState.questionCount
+    );
+    // Отображаем идентификатор сессии.
+    sessionIdElement.textContent = adminState.sessionId;
+    // Отображаем название текущего статуса.
+    sessionStatus.textContent =
+        SESSION_STATUS_LABELS[adminState.status];
+    // Обновляем CSS-оформление статуса.
+    sessionStatus.dataset.status = adminState.status;  
 }
 
+// публикация текущего черновика викторины.
+
+/**
+ * Публикует текущий черновик викторины через административный API.
+ *
+ * Проверяет наличие сессии, её текущий статус и токен
+ * администратора. Предотвращает повторную отправку запроса
+ * во время выполнения другой операции.
+ *
+ * Отправляет POST-запрос на публикацию викторины.
+ * После получения HTTP 204 No Content переводит интерфейс
+ * в состояние published.
+ *
+ * Ошибки авторизации, сетевые ошибки и ошибки API
+ * обрабатываются внутри функции.
+ *
+ * @returns {Promise<void>} Завершается после обработки
+ *     результата публикации и обновления интерфейса.
+ */
+async function publishSession() {
+    // Получаем необходимые свойства текущего состояния.
+    const { sessionId, status, isLoading } = adminState;
+
+    // Проверяем возможность публикации.
+    if (isLoading || status !== "draft" || !sessionId) {
+        return;
+    }
+
+    // Получаем актуальный токен администратора.
+    const token = tokenInput.value.trim();
+
+    // Проверяем наличие токена.
+    if (!token) {
+        showResult(
+            "Введи токен администратора.",
+            "error"
+        );
+
+        // Перемещаем курсор в поле ввода токена.
+        tokenInput.focus();
+
+        return;
+    }
+
+    // Блокируем повторное выполнение операции.
+    setLoading(true);
+
+    // Уведомляем администратора о начале публикации.
+    showResult(
+        "Публикуем викторину…",
+        "pending"
+    );
+
+    try {
+        // Отправляем запрос на публикацию текущей сессии.
+        const data = await adminRequest(
+            `/admin/sessions/${encodeURIComponent(sessionId)}/publish`,
+            token,
+            {
+                method: "POST",
+            }
+        );
+
+        // Ожидаем HTTP 204, который adminRequest преобразует в null.
+        if (data !== null) {
+            showResult(
+                "Неожиданный ответ сервера. Публикация не подтверждена.",
+                "error"
+            );
+
+            return;
+        }
+
+        // Изменяем состояние после подтверждения публикации.
+        adminState.status = "published";
+
+        // Отображаем сообщение об успешной операции.
+        showResult(
+            "Викторина опубликована. Регистрация открыта.",
+            "success"
+        );
+
+    } catch (error) {
+        // Обрабатываем ошибки административного API.
+        if (error instanceof AdminRequestError) {
+
+            // При отсутствии ответа результат публикации неизвестен.
+            const message = error.status === null
+                ? "Ответ сервера не получен. Публикация не подтверждена."
+                : error.message;
+
+            showResult(message, "error");
+
+        } else {
+            // Регистрируем непредвиденную ошибку в консоли.
+            console.error(
+                "Ошибка публикации викторины.",
+                error
+            );
+
+            showResult(
+                "Не удалось подтвердить публикацию.",
+                "error"
+            );
+        }
+
+    } finally {
+        // Снимаем блокировку и обновляем карточку сессии.
+        setLoading(false);
+    }
+}
+
+// Регистрация обработчика создания черновика.
 form.addEventListener("submit", createDraft);
+// регистрация обработчика публикации викторины.
+publishButton.addEventListener("click", publishSession);
+// Первоначальное отображение состояния страницы.
 renderSession();
+// Активируем кнопку создания черновика.
 submitButton.disabled = false;
