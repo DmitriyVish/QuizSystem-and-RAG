@@ -1,4 +1,4 @@
-//  форма создания черновика.
+// форма создания черновика.
 const form = document.querySelector("#draft-form");
 const tokenInput = document.querySelector("#admin-token");
 const fileInput = document.querySelector("#quiz-file");
@@ -17,6 +17,10 @@ const publishButton = document.querySelector("#publish-session");
 const tokenPanel = document.querySelector("#token-panel");
 const tokenValue = document.querySelector("#join-token");
 const retryButton = document.querySelector("#retry-token");
+
+// элементы управления копированием токена.
+const copyButton = document.querySelector("#copy-token");
+const copyResult = document.querySelector("#copy-result");
 
 
 /**
@@ -407,19 +411,20 @@ const SESSION_STATUS_LABELS = Object.freeze({
     finished: "Завершена"
 });
 
-// отображение карточки с токеном регистрации.
+// управление карточкой и копированием токена.
 
 /**
  * Обновляет карточку текущей сессии викторины.
  *
- * Управляет видимостью карточки, доступностью публикации,
- * отображением токена регистрации и доступностью кнопки
- * его повторного получения.
+ * Управляет отображением информации о викторине,
+ * доступностью публикации, получением и копированием
+ * токена регистрации.
  *
- * При создании нового черновика очищает ранее отображаемый
- * токен регистрации.
+ * При переходе в состояние без доступного токена
+ * очищает значение предыдущего токена и сообщение
+ * о результате его копирования.
  *
- * @returns {void} Обновляет элементы административной страницы.
+ * @returns {void} Обновляет HTML-элементы страницы.
  *
  * @throws {TypeError} Если обязательные HTML-элементы
  *     отсутствуют в DOM документа.
@@ -437,24 +442,38 @@ function renderSession() {
         adminState.status !== "draft" ||
         adminState.isLoading;
 
-    // проверяем наличие полученного токена.
+    // Проверяем состояние токена.
     const ready = adminState.status === "tokenReady";
 
-    // отображаем панель только после получения токена.
+    // Управляем видимостью панели токена.
     tokenPanel.hidden = !ready;
 
-    // отображаем токен или очищаем его значение.
+    // определяем доступность кнопки копирования.
+    copyButton.disabled =
+        !ready ||
+        !adminState.joinToken ||
+        adminState.isLoading;
+
+    //очищаем предыдущий результат копирования.
+    if (!ready) {
+        copyResult.textContent = "";
+
+        // Удаляем атрибут оформления сообщения.
+        delete copyResult.dataset.kind;
+    }
+
+    // Отображаем токен или очищаем его значение.
     tokenValue.textContent = ready
         ? adminState.joinToken
         : "";
 
-    // определяем видимость кнопки повторного получения.
+    // Управляем видимостью кнопки повторного получения токена.
     retryButton.hidden = ![
         "published",
         "unconfirmed",
     ].includes(adminState.status);
 
-    // блокируем кнопку во время запроса.
+    // Блокируем кнопку повторного получения во время загрузки.
     retryButton.disabled = adminState.isLoading;
 
     // При отсутствии сессии прекращаем выполнение.
@@ -470,7 +489,7 @@ function renderSession() {
         adminState.questionCount
     );
 
-    // Отображаем ID сессии.
+    // Отображаем идентификатор сессии.
     sessionIdElement.textContent = adminState.sessionId;
 
     // Отображаем текущий статус.
@@ -745,16 +764,120 @@ async function publishSession() {
     );
 }
 
+// копирование токена регистрации в буфер обмена.
+
+/**
+ * Копирует токен регистрации текущей викторины
+ * в системный буфер обмена через Clipboard API.
+ *
+ * Проверяет наличие токена и состояние сессии.
+ * Предотвращает повторное выполнение операции во время загрузки.
+ *
+ * Если Clipboard API отсутствует или браузер отклонил запрос,
+ * выделяет токен в документе и предлагает ручное копирование.
+ *
+ * Перед отображением результата проверяет, что текущая сессия
+ * и её токен не изменились за время асинхронной операции.
+ *
+ * Функция не отправляет HTTP-запросы и не изменяет данные
+ * викторины на сервере.
+ *
+ * @returns {Promise<void>} Завершается после попытки копирования
+ *     и отображения результата в интерфейсе.
+ *
+ * @throws {TypeError} Если обязательные HTML-элементы
+ *     отсутствуют в DOM документа.
+ *
+ * Ошибки доступа к буферу обмена обрабатываются внутри функции.
+ */
+async function copyJoinToken() {
+    // Получаем состояние сессии на момент нажатия кнопки.
+    const {
+        sessionId,
+        status,
+        joinToken,
+        isLoading,
+    } = adminState;
+
+    // Проверяем возможность копирования.
+    if (
+        isLoading ||
+        status !== "tokenReady" ||
+        !joinToken
+    ) {
+        return;
+    }
+
+    // Блокируем повторное выполнение операции.
+    setLoading(true);
+
+    // Сообщаем о начале копирования.
+    copyResult.textContent = "Копируем токен…";
+    copyResult.dataset.kind = "pending";
+
+    // Сохраняем результат выполнения операции.
+    let copied = false;
+
+    try {
+        // Проверяем доступность метода записи в буфер обмена.
+        if (typeof navigator.clipboard?.writeText === "function") {
+
+            // Записываем токен регистрации в буфер обмена.
+            await navigator.clipboard.writeText(joinToken);
+
+            // Подтверждаем успешное завершение записи.
+            copied = true;
+        }
+
+    } catch {
+        // Браузер мог запретить доступ к буферу обмена.
+        copied = false;
+
+    } finally {
+        // Восстанавливаем доступность элементов управления.
+        setLoading(false);
+    }
+
+    // Проверяем, что за время копирования сессия не изменилась.
+    if (
+        adminState.sessionId !== sessionId ||
+        adminState.joinToken !== joinToken ||
+        adminState.status !== "tokenReady"
+    ) {
+        return;
+    }
+
+    // Отображаем подтверждение успешного копирования.
+    if (copied) {
+        copyResult.dataset.kind = "success";
+        copyResult.textContent = "Токен скопирован.";
+
+        return;
+    }
+
+    // Предлагаем ручное копирование при недоступности Clipboard API.
+    copyResult.dataset.kind = "manual";
+
+    copyResult.textContent =
+        "Скопируйте токен вручную через меню браузера " +
+        "или Ctrl+C (на Mac — ⌘C).";
+
+    // Автоматически выделяем текст токена.
+    window.getSelection()?.selectAllChildren(tokenValue);
+}
+
+
 // Регистрация обработчика создания черновика.
 form.addEventListener("submit", createDraft);
 // Регистрация обработчика публикации.
 publishButton.addEventListener("click", publishSession);
-// повторное получение токена регистрации.
+// Регистрация обработчика повторного получения токена.
 retryButton.addEventListener(
     "click",
     () => loadJoinToken()
 );
-
+// регистрация обработчика копирования токена.
+copyButton.addEventListener("click", copyJoinToken);
 // Первоначальное отображение состояния страницы.
 renderSession();
 // Активируем кнопку создания черновика.

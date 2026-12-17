@@ -37,10 +37,10 @@
         
     <!-- карточка текущей сессии викторины. -->
     <section
-    id="session-card"
-    class="session-card"
-    aria-labelledby="session-heading"
-    hidden
+        id="session-card"
+        class="session-card"
+        aria-labelledby="session-heading"
+        hidden
 >
 <!-- Заголовок раздела. -->
 <h2 id="session-heading">
@@ -117,10 +117,30 @@
         Передайте этот токен участникам для подключения к викторине.
     </p>
 
-    <!-- Значение токена будет установлено через JavaScript. -->
-    <div class="token-container">
-        <code id="join-token" class="join-token"></code>
-    </div>
+    <!-- токен регистрации и кнопка копирования. -->
+<div class="token-container">
+
+    <!-- Значение токена регистрации. -->
+    <code id="join-token" class="join-token"></code>
+
+    <!-- кнопка копирования токена. -->
+    <button
+        id="copy-token"
+        type="button"
+        disabled
+    >
+        Скопировать токен
+    </button>
+
+</div>
+
+<!-- сообщение о результате копирования. -->
+<p
+    id="copy-result"
+    class="copy-result"
+    role="status"
+    aria-atomic="true"
+></p>
 
 </section>
     

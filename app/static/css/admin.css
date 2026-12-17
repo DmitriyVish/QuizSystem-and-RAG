@@ -265,8 +265,9 @@ button:disabled { opacity: 0.55; cursor: default; }
     border-radius: 8px;
 }
 
-/* оформление самого токена. */
+/* оформление токена регистрации. */
 .join-token {
+    flex: 1; 
     min-width: 0;
     font-family: monospace;
     font-size: 1.1rem;
@@ -322,4 +323,75 @@ button:disabled { opacity: 0.55; cursor: default; }
 .session-status[data-status="unconfirmed"] {
     background-color: #ffedd5;
     color: #9a3412;
+}
+
+/* кнопка копирования токена. */
+#copy-token {
+    flex-shrink: 0;
+    padding: 10px 16px;
+    border: 1px solid #15803d;
+    border-radius: 8px;
+    background-color: #15803d;
+    color: #ffffff;
+    font-size: 0.95rem;
+    font-weight: 500;
+    cursor: pointer;
+}
+
+/* наведение на доступную кнопку. */
+#copy-token:hover:not(:disabled) {
+    background-color: #166534;
+}
+
+/* активное нажатие кнопки. */
+#copy-token:active:not(:disabled) {
+    background-color: #14532d;
+}
+
+/* выделение кнопки при навигации с клавиатуры. */
+#copy-token:focus-visible {
+    outline: 3px solid #86efac;
+    outline-offset: 3px;
+}
+
+ 
+/* заблокированная кнопка. */
+#copy-token:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+/* область сообщения о копировании. */
+.copy-result {
+    margin: 12px 0 0;
+    font-size: 0.9rem;
+    line-height: 1.5;
+}
+
+/*  убираем отступ для пустого сообщения. */
+.copy-result:empty {
+    margin: 0;
+}
+
+/* копирование выполняется. */
+.copy-result[data-kind="pending"] {
+    color: #475569;
+}
+
+/*  токен успешно скопирован. */
+.copy-result[data-kind="success"] {
+    color: #166534;
+    font-weight: 600;
+}
+
+/* требуется ручное копирование. */
+.copy-result[data-kind="manual"] {
+    color: #92400e;
+}
+
+/* адаптация кнопки для мобильных устройств. */
+@media (max-width: 600px) {
+    #copy-token {
+        width: 100%;
+    }
 }
