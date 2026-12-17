@@ -10,6 +10,8 @@ from contextlib import asynccontextmanager
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 from fastapi import FastAPI, HTTPException, Request, status, Response, Depends 
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import HTMLResponse
@@ -32,9 +34,22 @@ from app.storage import (
 CLEANUP_INTERVAL_SECONDS = 60
 logger = logging.getLogger(__name__)
 
+# Директория приложения app.
 BASE_DIR = Path(__file__).resolve().parent
+# корневая директория проекта QuizSystem.
+PROJECT_DIR = BASE_DIR.parent
+# Директория статических ресурсов.
 STATIC_DIR = BASE_DIR / "static"
+# Директория HTML-шаблонов.
 TEMPLATES_DIR = BASE_DIR / "templates"
+# путь к локальному файлу конфигурации.
+ENV_PATH = PROJECT_DIR / ".env"
+# загрузка локальных переменных окружения.
+load_dotenv(
+    dotenv_path=ENV_PATH,
+    override=False,
+    encoding="utf-8"
+)
 
 # отдельная Bearer-схема для административного доступа.
 _admin_bearer = HTTPBearer(auto_error=False, scheme_name="AdminBearer")
