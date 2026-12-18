@@ -22,6 +22,27 @@ const retryButton = document.querySelector("#retry-token");
 const copyButton = document.querySelector("#copy-token");
 const copyResult = document.querySelector("#copy-result");
 
+// стандартное время ожидания административного запроса.
+/**
+ * Максимальное время ожидания HTTP-запроса по умолчанию.
+ * Значение указано в миллисекундах.
+ *
+ * @type {number}
+ */
+const REQUEST_TIMEOUT_MS = 10_000;
+
+
+// увеличенное время ожидания создания черновика.
+
+/**
+ * Максимальное время ожидания создания черновика викторины.
+ * Учитывает передачу JSON, проверку данных и запись в SQLite.
+ *
+ * @type {number}
+ */
+const DRAFT_TIMEOUT_MS = 15_000;
+
+
 /**
  * Категории ошибок административного интерфейса.
  *
@@ -133,8 +154,8 @@ class AdminRequestError extends Error {
         super(message);
         // Название класса исключения.
         this.name = "AdminRequestError";
-        // HTTP-статус ответа.        this.status = status;
-
+        // HTTP-статус ответа. 
+        this.status = status;
         // категория возникшей ошибки.
         this.kind = kind;
     }
@@ -151,7 +172,7 @@ function showResult(message, kind) {
     result.textContent = message;
 }
 
-// ИЗМЕНЕНО: безопасная обработка структуры ошибок FastAPI.
+// безопасная обработка структуры ошибок FastAPI.
 
 /**
  * Преобразует поле detail из ответа FastAPI
@@ -258,6 +279,17 @@ function handleAdminError(error, operation) {
         );
     }
 
+    // предупреждаем о возможном повторном создании черновика.
+    if (
+        operation === "draft" &&
+        error instanceof AdminRequestError &&
+        error.kind === "timeout"
+    ) {
+        message +=
+            " Черновик мог сохраниться." +
+            " Повторная отправка может создать копию.";
+    }
+
     // Уточняем результат публикации при ошибке получения токена.
     if (operation === "token") {
         const prefix = adminState.status === "published"
@@ -293,12 +325,51 @@ function handleAdminError(error, operation) {
  *     ошибке формирования заголовков, сетевой ошибке,
  *     ошибочном HTTP-статусе или некорректном ответе.
  */
+
+
+// добавлено ограничение времени ожидания HTTP-запроса.
+
+/**
+ * Выполняет авторизованный HTTP-запрос
+ * к административному API QuizSystem.
+ *
+ * Проверяет токен администратора, формирует HTTP-заголовки,
+ * отправляет запрос и обрабатывает полученный ответ.
+ *
+ * Ограничивает время ожидания получения ответа
+ * и чтения его содержимого через AbortController.
+ *
+ * Поддерживает JSON-объекты и ответы HTTP 204 No Content.
+ *
+ * @param {string} path Относительный путь административного API.
+ * @param {string} token Токен авторизации администратора.
+ * @param {Object} [options={}] Параметры HTTP-запроса.
+ * @param {"GET"|"POST"} [options.method="GET"] HTTP-метод.
+ * @param {string} [options.body] Тело запроса в формате JSON.
+ * @param {number} [options.timeoutMs=10000] Максимальное время
+ *     ожидания запроса в миллисекундах.
+ *
+ * @returns {Promise<Record<string, unknown>|null>}
+ *     Полученный JSON-объект или null при HTTP 204.
+ *
+ * @throws {AdminRequestError} Если отсутствует токен,
+ *     произошла ошибка формирования заголовков,
+ *     превышено время ожидания, возникла сетевая ошибка,
+ *     сервер вернул ошибочный HTTP-статус
+ *     или некорректную структуру ответа.
+ */
 async function adminRequest(
     path,
     token,
-    { method = "GET", body } = {}
+    {
+        method = "GET",
+        body,
+
+        // время ожидания по умолчанию.
+        timeoutMs = REQUEST_TIMEOUT_MS,
+    } = {}
 ) {
-    // явно указываем категорию ошибки авторизации.
+    // Проверяем наличие административного токена.
     if (!token.trim()) {
         throw new AdminRequestError(
             "Введи токен администратора.",
@@ -307,16 +378,16 @@ async function adminRequest(
         );
     }
 
-    // Создаём объект HTTP-заголовков.
+    // Создаём HTTP-заголовки.
     const headers = new Headers();
 
-    // отдельно обрабатываем ошибки формирования заголовков.
     try {
         headers.set(
             "Authorization",
             `Bearer ${token.trim()}`
         );
 
+        // Указываем формат при наличии тела запроса.
         if (body !== undefined) {
             headers.set(
                 "Content-Type",
@@ -332,35 +403,69 @@ async function adminRequest(
         );
     }
 
+    // создаём отдельный контроллер для текущего запроса.
+    const controller = new AbortController();
+    // запускаем таймер автоматической отмены.
+    const timerId = setTimeout(() => {
+        controller.abort();
+    }, timeoutMs);
+
+    // Объект HTTP-ответа.
     let response;
 
-    // Отправляем HTTP-запрос.
+    // данные ответа объявляем до блока try.
+    let data = null;
+
     try {
+        // Отправляем HTTP-запрос.
         response = await fetch(path, {
             method,
             headers,
             body,
             mode: "same-origin",
+
+            // связываем запрос с контроллером отмены.
+            signal: controller.signal,
         });
 
-    } catch {
-        // явно указываем сетевую ошибку.
-        throw new AdminRequestError(
-            "Не удалось связаться с сервером.",
-            null,
-            "network"
-        );
+        // Ответ без содержимого.
+        if (response.status === 204) {
+            return null;
+        }
+
+        // читаем тело ответа до очистки таймера.
+        data = await response.json();
+
+    } catch (error) {
+
+        // проверяем, была ли операция отменена таймером.
+        if (controller.signal.aborted) {
+            throw new AdminRequestError(
+                "Превышено время ожидания ответа сервера.",
+                response?.status ?? null,
+                "timeout"
+            );
+        }
+
+        //обрабатываем ошибки сетевого соединения
+        // и ошибки чтения тела ответа.
+        if (!response || !(error instanceof SyntaxError)) {
+            throw new AdminRequestError(
+                "Не удалось получить ответ сервера.",
+                response?.status ?? null,
+                "network"
+            );
+        }
+
+        // При некорректном JSON переменная data остаётся null.
+        // Далее проверяем HTTP-статус и структуру ответа.
+
+    } finally {
+        // гарантированно очищаем таймер.
+        clearTimeout(timerId);
     }
 
-    // Успешный ответ без тела.
-    if (response.status === 204) {
-        return null;
-    }
-
-    // Преобразуем ответ сервера в объект JavaScript.
-    const data = await response.json().catch(() => null);
-
-    // Категория определяется автоматически по HTTP-статусу.
+    // Проверяем ошибочный HTTP-статус.
     if (!response.ok) {
         throw new AdminRequestError(
             describeApiError(response.status, data?.detail),
@@ -380,6 +485,7 @@ async function adminRequest(
         );
     }
 
+    // Возвращаем проверенные данные.
     return data;
 }
 
@@ -433,13 +539,16 @@ async function createDraft(event) {
         // Проверяем синтаксис JSON.
         const quiz = JSON.parse(rawJson);
 
-        //  используем универсальную функцию запроса.
+        // увеличенное время ожидания создания черновика.
         const data = await adminRequest(
             "/admin/sessions",
             token,
             {
                 method: "POST",
                 body: rawJson,
+
+                //  максимальное ожидание 15 секунд.
+                timeoutMs: DRAFT_TIMEOUT_MS,
             }
         );
 
