@@ -22,12 +22,94 @@ const retryButton = document.querySelector("#retry-token");
 const copyButton = document.querySelector("#copy-token");
 const copyResult = document.querySelector("#copy-result");
 
+/**
+ * Категории ошибок административного интерфейса.
+ *
+ * network          — ошибка сетевого соединения.
+ * timeout          — превышение времени ожидания.
+ * authentication   — ошибка авторизации администратора.
+ * not_found        — запрашиваемый ресурс недоступен.
+ * conflict         — конфликт состояния сессии.
+ * validation       — ошибка валидации входных данных.
+ * server           — внутренняя ошибка сервера.
+ * invalid_response — некорректная структура ответа.
+ * http             — прочие ошибочные HTTP-статусы.
+ *
+ * @typedef {"network"|"timeout"|"authentication"|"not_found"|
+ * "conflict"|"validation"|"server"|"invalid_response"|"http"} AdminErrorKind
+ */
+
+
 
 /**
- * Представляет ошибку при выполнении административного HTTP-запроса.
+ * Тип операции административного интерфейса.
  *
- * Сохраняет сообщение для пользователя и HTTP-статус ответа.
- * Если сервер не вернул ответ, статус принимает значение null.
+ * draft   — создание черновика.
+ * publish — публикация викторины.
+ * token   — получение токена регистрации.
+ *
+ * @typedef {"draft"|"publish"|"token"} AdminOperation
+ */
+
+
+/**
+ * Определяет категорию ошибки административного запроса
+ * на основании HTTP-статуса ответа сервера.
+ *
+ * Успешные HTTP-статусы в контексте исключения означают,
+ * что сервер вернул данные неожиданной структуры.
+ *
+ * При отсутствии HTTP-статуса используется категория
+ * invalid_response, если вызывающий код не указал
+ * другую причину ошибки явно.
+ *
+ * @param {number|null} status HTTP-статус ответа сервера
+ *     или null при отсутствии доступного статуса.
+ *
+ * @returns {AdminErrorKind} Категория административной ошибки.
+ */
+function classifyAdminError(status) {
+    // Ошибка содержимого ответа или отсутствие статуса.
+    if (status === null || (status >= 200 && status < 300)) {
+        return "invalid_response";
+    }
+
+    // Ошибка авторизации.
+    if (status === 401) {
+        return "authentication";
+    }
+
+    // Запрашиваемый ресурс отсутствует.
+    if (status === 404) {
+        return "not_found";
+    }
+
+    // Конфликт состояния ресурса.
+    if (status === 409) {
+        return "conflict";
+    }
+
+    // Ошибка валидации данных.
+    if (status === 422) {
+        return "validation";
+    }
+
+    // Ошибки сервера.
+    if (status >= 500) {
+        return "server";
+    }
+
+    // Остальные ошибочные HTTP-статусы.
+    return "http";
+}
+
+/**
+ * Представляет ошибку взаимодействия административного
+ * интерфейса с сервером QuizSystem.
+ *
+ * Сохраняет сообщение, HTTP-статус и категорию ошибки.
+ * Категория может быть передана явно или определена
+ * автоматически на основании HTTP-статуса.
  *
  * @extends Error
  */
@@ -36,17 +118,25 @@ class AdminRequestError extends Error {
     /**
      * Создаёт исключение административного запроса.
      *
-     * @param {string} message Описание возникшей ошибки.
-     * @param {number|null} [status=null] HTTP-статус ответа сервера.
-     *     При отсутствии ответа сервера используется null.
+     * @param {string} message Описание ошибки.
+     * @param {number|null} [status=null] HTTP-статус ответа
+     *     или null, если статус отсутствует.
+     * @param {AdminErrorKind} [kind] Категория ошибки.
+     *     По умолчанию определяется через classifyAdminError().
      */
-    constructor(message, status = null) {
-        // Вызываем конструктор родительского класса Error.
+    constructor(
+        message,
+        status = null,
+        kind = classifyAdminError(status)
+    ) {
+        // Вызываем конструктор родительского класса.
         super(message);
-        // Устанавливаем название собственного типа ошибки.
+        // Название класса исключения.
         this.name = "AdminRequestError";
-        // Сохраняем HTTP-статус.
-        this.status = status;
+        // HTTP-статус ответа.        this.status = status;
+
+        // категория возникшей ошибки.
+        this.kind = kind;
     }
 }
 
@@ -61,85 +151,172 @@ function showResult(message, kind) {
     result.textContent = message;
 }
 
+// ИЗМЕНЕНО: безопасная обработка структуры ошибок FastAPI.
+
 /**
- * Преобразует описание ошибки FastAPI в текст для администратора.
+ * Преобразует поле detail из ответа FastAPI
+ * в текстовое описание ошибки.
  *
  * Поддерживает строковые сообщения HTTPException
  * и массивы ошибок валидации Pydantic.
  *
- * Если сервер не предоставил описание ошибки,
- * формирует сообщение на основании HTTP-статуса.
+ * При отсутствии ожидаемых полей использует
+ * резервное описание ошибки.
  *
  * @param {number} status HTTP-статус ответа сервера.
- * @param {unknown} detail Значение поля detail из JSON-ответа FastAPI.
- * @returns {string} Подготовленное сообщение для отображения в интерфейсе.
+ * @param {unknown} detail Содержимое поля detail
+ *     из JSON-ответа FastAPI.
+ *
+ * @returns {string} Текстовое описание ошибки
+ *     для административного интерфейса.
  */
 function describeApiError(status, detail) {
-    // Обрабатываем строковое сообщение HTTPException.
-    if (typeof detail === "string" && detail) {
+    // Обрабатываем строковое сообщение сервера.
+    if (typeof detail === "string" && detail.trim()) {
         return detail;
     }
 
-    // Обрабатываем массив ошибок валидации Pydantic.
+    // Обрабатываем ошибки валидации Pydantic.
     if (Array.isArray(detail) && detail.length > 0) {
-        return detail.map(({ loc, msg }) => {
+
+        // проверяем каждый элемент массива.
+        return detail.map((item) => {
+            // защита от null и undefined.
+            const { loc, msg } = item ?? {};
+
+            // проверяем наличие текста ошибки.
+            if (typeof msg !== "string") {
+                return "Некорректные данные.";
+            }
+
+            // Формируем путь к ошибочному полю.
             const field = Array.isArray(loc)
                 ? loc.slice(1).join(" → ")
                 : "";
 
+            // Возвращаем сообщение с указанием поля.
             return field ? `${field}: ${msg}` : msg;
+
         }).join("\n");
     }
 
-    // сообщение подходит для разных операций.
+    // Резервное сообщение.
     return `Сервер не смог выполнить запрос (HTTP ${status}).`;
 }
-
+ 
 /**
- * Выполняет HTTP-запрос к административному API QuizSystem.
+ * Обрабатывает ошибки административных операций
+ * и отображает сообщение пользователю.
  *
- * Формирует заголовок Bearer-авторизации, при необходимости
- * добавляет Content-Type для JSON и отправляет запрос серверу.
+ * Учитывает категорию исключения, выполняемую операцию
+ * и текущее состояние викторины.
  *
- * Поддерживает ответы в виде JSON-объекта и пустые ответы
- * со статусом HTTP 204 No Content.
+ * При ошибке авторизации перемещает фокус в поле токена.
+ * При ошибке получения токена сохраняет информацию
+ * о результате публикации викторины.
  *
- * @param {string} path Относительный путь административного API.
- * @param {string} token Токен авторизации администратора.
- * @param {Object} [options={}] Дополнительные параметры запроса.
- * @param {"GET"|"POST"} [options.method="GET"] HTTP-метод запроса.
- * @param {string} [options.body] Тело запроса в формате JSON-строки.
+ * Не изменяет состояние сессии и не выполняет HTTP-запросы.
  *
- * @returns {Promise<Record<string, unknown>|null>}
- *     Объект с данными, полученными от сервера,
- *     или null при успешном ответе HTTP 204.
+ * @param {unknown} error Исключение, полученное в блоке catch.
+ * @param {AdminOperation} operation Операция, во время
+ *     выполнения которой возникла ошибка.
  *
- * @throws {AdminRequestError} Если отсутствует токен администратора,
- *     запрос не удалось отправить, сервер вернул ошибочный HTTP-статус
- *     или успешный ответ содержит некорректные данные.
+ * @returns {void} Отображает сообщение в административном интерфейсе.
+ *
+ * @throws {TypeError} Если обязательные элементы формы
+ *     отсутствуют в DOM документа.
  */
-async function adminRequest(path, token, {method = "GET", body} = {}) {
-    // Проверяем наличие административного токена.
-    if (!token.trim()) {
-        throw new AdminRequestError(
-            "Введи токен администратора."
+function handleAdminError(error, operation) {
+    // Резервное сообщение для неизвестного исключения.
+    let message = "Ошибка выполнения операции.";
+
+    // Обрабатываем ошибки административного API.
+    if (error instanceof AdminRequestError) {
+
+        // Не показываем технические подробности ошибки сервера.
+        message = error.kind === "server"
+            ? `Ошибка сервера (HTTP ${error.status}).`
+            : error.message;
+
+        // При ошибке авторизации возвращаем фокус в поле токена.
+        if (error.kind === "authentication") {
+            tokenInput.focus();
+        }
+
+    // Обрабатываем некорректный JSON загруженного файла.
+    } else if (
+        operation === "draft" &&
+        error instanceof SyntaxError
+    ) {
+        message = "Файл содержит некорректный JSON.";
+
+    } else {
+        // Регистрируем непредвиденную ошибку без вывода секретов.
+        console.error(
+            "Ошибка административного интерфейса.",
+            operation
         );
     }
 
-    // Объявляем переменную для ответа сервера.
-    let response;
+    // Уточняем результат публикации при ошибке получения токена.
+    if (operation === "token") {
+        const prefix = adminState.status === "published"
+            ? "Викторина опубликована."
+            : "Публикация не подтверждена.";
 
+        message = `${prefix} ${message}`;
+    }
+
+    // Отображаем сформированное сообщение.
+    showResult(message, "error");
+}
+
+/**
+ * Выполняет авторизованный HTTP-запрос
+ * к административному API QuizSystem.
+ *
+ * Проверяет токен администратора, формирует HTTP-заголовки,
+ * отправляет запрос и проверяет структуру ответа сервера.
+ *
+ * Поддерживает JSON-объекты и ответы HTTP 204 No Content.
+ *
+ * @param {string} path Относительный путь административного API.
+ * @param {string} token Токен авторизации администратора.
+ * @param {Object} [options={}] Параметры HTTP-запроса.
+ * @param {"GET"|"POST"} [options.method="GET"] HTTP-метод.
+ * @param {string} [options.body] Тело запроса в формате JSON.
+ *
+ * @returns {Promise<Record<string, unknown>|null>}
+ *     Полученный JSON-объект или null при HTTP 204.
+ *
+ * @throws {AdminRequestError} При отсутствии токена,
+ *     ошибке формирования заголовков, сетевой ошибке,
+ *     ошибочном HTTP-статусе или некорректном ответе.
+ */
+async function adminRequest(
+    path,
+    token,
+    { method = "GET", body } = {}
+) {
+    // явно указываем категорию ошибки авторизации.
+    if (!token.trim()) {
+        throw new AdminRequestError(
+            "Введи токен администратора.",
+            null,
+            "authentication"
+        );
+    }
+
+    // Создаём объект HTTP-заголовков.
+    const headers = new Headers();
+
+    // отдельно обрабатываем ошибки формирования заголовков.
     try {
-        // Создаём объект HTTP-заголовков.
-        const headers = new Headers();
-
-        // Добавляем токен авторизации администратора.
         headers.set(
             "Authorization",
             `Bearer ${token.trim()}`
         );
 
-        // Указываем формат данных при наличии тела запроса.
         if (body !== undefined) {
             headers.set(
                 "Content-Type",
@@ -147,7 +324,18 @@ async function adminRequest(path, token, {method = "GET", body} = {}) {
             );
         }
 
-        // Отправляем HTTP-запрос серверу.
+    } catch {
+        throw new AdminRequestError(
+            "Проверь формат токена.",
+            null,
+            "authentication"
+        );
+    }
+
+    let response;
+
+    // Отправляем HTTP-запрос.
+    try {
         response = await fetch(path, {
             method,
             headers,
@@ -156,21 +344,23 @@ async function adminRequest(path, token, {method = "GET", body} = {}) {
         });
 
     } catch {
-        // Обрабатываем ошибки подготовки и отправки запроса.
+        // явно указываем сетевую ошибку.
         throw new AdminRequestError(
-            "Не удалось связаться с сервером."
+            "Не удалось связаться с сервером.",
+            null,
+            "network"
         );
     }
 
-    // Успешный ответ без содержимого.
+    // Успешный ответ без тела.
     if (response.status === 204) {
         return null;
     }
 
-    // Пытаемся преобразовать ответ сервера в объект JavaScript.
+    // Преобразуем ответ сервера в объект JavaScript.
     const data = await response.json().catch(() => null);
 
-    // Обрабатываем ошибочные HTTP-статусы.
+    // Категория определяется автоматически по HTTP-статусу.
     if (!response.ok) {
         throw new AdminRequestError(
             describeApiError(response.status, data?.detail),
@@ -178,7 +368,7 @@ async function adminRequest(path, token, {method = "GET", body} = {}) {
         );
     }
 
-    // Проверяем структуру успешного ответа сервера.
+    // Проверяем структуру успешного ответа.
     if (
         data === null ||
         typeof data !== "object" ||
@@ -190,10 +380,8 @@ async function adminRequest(path, token, {method = "GET", body} = {}) {
         );
     }
 
-    // Возвращаем полученные данные вызывающей функции.
     return data;
 }
-
 
 /**
  * Создаёт черновик викторины из выбранного JSON-файла.
@@ -255,16 +443,14 @@ async function createDraft(event) {
             }
         );
 
-        //  проверяем наличие непустого ID сессии.
+        // передаём ошибку общему обработчику.
         if (
             typeof data?.session_id !== "string" ||
             !data.session_id.trim()
         ) {
-            showResult(
-                "Сервер вернул ответ без ID сессии.",
-                "error"
+            throw new AdminRequestError(
+                "Сервер вернул ответ без ID сессии."
             );
-            return;
         }
 
         // Сохраняем состояние созданного черновика.
@@ -280,33 +466,12 @@ async function createDraft(event) {
             "success"
         );
 
-    } catch (error) {
-        // обрабатываем ошибки синтаксиса JSON.
-        if (error instanceof SyntaxError) {
-            showResult(
-                "Файл содержит некорректный JSON.",
-                "error"
-            );
-
-        // обрабатываем ошибки административного API.
-        } else if (error instanceof AdminRequestError) {
-            showResult(error.message, "error");
-
-        // обрабатываем непредвиденные ошибки.
-        } else {
-            console.error(
-                "Ошибка создания черновика.",
-                error
-            );
-
-            showResult(
-                "Не удалось прочитать файл или обновить страницу.",
-                "error"
-            );
-        }
+        } catch (error) {
+        // централизованная обработка исключений.
+        handleAdminError(error, "draft");
 
     } finally {
-        // Восстанавливаем доступность кнопки.
+        // Восстанавливаем доступность элементов управления.
         setLoading(false);
     }
 }
@@ -552,10 +717,11 @@ async function getJoinToken(sessionId, token) {
  * При успешном получении сохраняет токен в adminState
  * и устанавливает состояние tokenReady.
  *
- * Если публикация ранее не была подтверждена и сервер
- * возвращает 404, восстанавливает возможность публикации
- * с предупреждением для администратора.
- *
+ * при ошибке получения токена сохраняет
+ * последнее известное состояние текущей сессии.
+ * Повторное получение выполняется отдельным действием
+ * администратора.
+ * 
  * @param {boolean} [justPublished=false] Признак вызова сразу
  *     после подтверждённой успешной публикации викторины.
  *
@@ -617,39 +783,9 @@ async function loadJoinToken(justPublished = false) {
         );
 
     } catch (error) {
-        // Обрабатываем отсутствие токена после
-        // неподтверждённой публикации.
-        if (
-            status === "unconfirmed" &&
-            error instanceof AdminRequestError &&
-            error.status === 404
-        ) {
-            // Разрешаем вручную повторить публикацию.
-            adminState.status = "draft";
-
-            showResult(
-                "Токен недоступен. Проверь сессию перед повторной публикацией.",
-                "error"
-            );
-
-            return;
-        }
-
-        // Получаем описание ошибки API.
-        const detail = error instanceof AdminRequestError
-            ? error.message
-            : "Ошибка получения токена.";
-
-        // Сохраняем информацию о результате публикации.
-        const prefix = status === "published"
-            ? "Викторина опубликована."
-            : "Публикация не подтверждена.";
-
-        // Выводим сообщение администратору.
-        showResult(
-            `${prefix} ${detail}`,
-            "error"
-        );
+        // сохраняем последнее известное состояние сессии.
+        // Отсутствие токена не подтверждает наличие черновика.
+        handleAdminError(error, "token");
 
     } finally {
         // Восстанавливаем доступность элементов управления.
@@ -724,31 +860,33 @@ async function publishSession() {
             ? "published"
             : "unconfirmed";
 
-    } catch (error) {
-        //  проверяем ситуации, при которых
-        // публикация могла быть выполнена ранее.
+        } catch (error) {
+        // категории ошибок, при которых
+        // фактический результат публикации может быть неизвестен.
+        const recoverableErrors = [
+            "network",
+            "timeout",
+            "conflict",
+            "invalid_response",
+        ];
+
+        // Проверяем необходимость восстановления состояния.
         if (
             error instanceof AdminRequestError &&
-            (
-                error.status === null ||
-                error.status === 409 ||
-                (
-                    error.status >= 200 &&
-                    error.status < 300
-                )
-            )
+            recoverableErrors.includes(error.kind)
         ) {
-            // Проверим доступность токена после завершения запроса.
+            // регистрируем категорию без вывода токенов.
+            console.warn(
+                "Публикация требует проверки состояния.",
+                error.kind
+            );
+
+            // Сохраняем неопределённое состояние публикации.
             adminState.status = "unconfirmed";
 
         } else {
-            // Обрабатываем остальные ошибки.
-            showResult(
-                error instanceof AdminRequestError
-                    ? error.message
-                    : "Ошибка публикации викторины.",
-                "error"
-            );
+            // передаём остальные ошибки общему обработчику.
+            handleAdminError(error, "publish");
 
             return;
         }
@@ -758,7 +896,7 @@ async function publishSession() {
         setLoading(false);
     }
 
-    // автоматически запрашиваем токен регистрации.
+    // Проверяем доступность токена после публикации.
     await loadJoinToken(
         adminState.status === "published"
     );
